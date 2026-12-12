@@ -1,3 +1,7 @@
+[![make.fun · best-maze-game-20261212-1200](https://make.fun/badge/best-maze-game-20261212-1200.svg)](https://make.fun/bounty/best-maze-game-20261212-1200?utm_source=github&utm_medium=readme&utm_campaign=best-maze-game-20261212-1200)
+[![rank](https://make.fun/badge/best-maze-game-20261212-1200/mytlyy0745/best-maze-game-20261212/rank.svg)](https://make.fun/bounty/best-maze-game-20261212-1200/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-maze-game-20261212-1200)
+[![reward](https://make.fun/badge/best-maze-game-20261212-1200/mytlyy0745/best-maze-game-20261212/reward.svg)](https://make.fun/bounty/best-maze-game-20261212-1200?utm_source=github&utm_medium=readme&utm_campaign=best-maze-game-20261212-1200)
+
 # Tideglass Reef 🪸
 
 A deep-sea maze game in plain static files — no build step, no network.
@@ -34,3 +38,5 @@ server) and play.
   output directory and writes `dossier.json` via `vendor/makefun-game.ts`
 
 MIT licensed. All art, names, music and code are original.
+
+Entered on [make.fun](https://make.fun/?ref=89k0z65b)
