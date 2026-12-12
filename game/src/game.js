@@ -5,6 +5,7 @@ import { TideAudio } from './audio.js';
 import {
   PALETTES, drawBackground, drawFloorTile, drawWallSegment, drawPearl,
   drawKey, drawExitGate, drawPlayer, drawJelly, drawBubbles,
+  drawRewardTile, drawPenaltyTile,
 } from './render.js';
 
 const WALL = { N: 1, E: 2, S: 4, W: 8 };
@@ -36,6 +37,8 @@ const state = {
   explored: new Set(),
   pearlsLeft: new Set(), pearlsGot: 0,
   keysLeft: new Set(), keysGot: 0,
+  rewardsLeft: new Map(), penaltiesLeft: new Map(), bonusScore: 0,
+  boostUntil: 0, slowUntil: 0, inkUntil: 0, popups: [],
   jellies: [], jellyTimer: 0,
   hearts: 3, steps: 0, elapsed: 0, penalty: 0,
   invulnUntil: 0, particles: [], toastUntil: 0,
@@ -100,6 +103,10 @@ function startLevel(level, seed) {
   state.pearlsLeft = new Set(m.pearlCells.map((c) => cellKey(c.x, c.y)));
   state.keysLeft = new Set(m.keyCells.map((c) => cellKey(c.x, c.y)));
   state.pearlsGot = 0; state.keysGot = 0;
+  state.rewardsLeft = new Map((m.rewardCells || []).map((c) => [cellKey(c.x, c.y), c.kind]));
+  state.penaltiesLeft = new Map((m.penaltyCells || []).map((c) => [cellKey(c.x, c.y), c.kind]));
+  state.bonusScore = 0; state.boostUntil = 0; state.slowUntil = 0; state.inkUntil = 0;
+  state.popups = [];
   state.jellies = m.jellyCells.map((c, i) => ({
     x: c.x, y: c.y, px: c.x, py: c.y, fromX: c.x, fromY: c.y, t: 1, seed: i * 1.7 + 0.6,
   }));
@@ -163,9 +170,70 @@ function tryStep(dir) {
   return true;
 }
 
+// ---------- road rewards & penalties ----------
+const effectActive = (until) => performance.now() < until;
+function speedFactor() {
+  return (effectActive(state.boostUntil) ? 1.8 : 1) * (effectActive(state.slowUntil) ? 0.55 : 1);
+}
+function visionRadius() { return effectActive(state.inkUntil) ? 1 : 2; }
+function popup(x, y, text, color) {
+  state.popups.push({ x: x + 0.5, y: y + 0.2, text, color, life: 1.6 });
+}
+const REWARD_INFO = {
+  star:   { toast: '⭐ Golden Starfish! +250 bonus points!', color: '#ffd76a' },
+  boost:  { toast: '🌀 Tailwind Current! Swim speed x1.8 for 6s!', color: '#6ef3ff' },
+  sonar:  { toast: '🔮 Sonar Shell! The reef lights up around you!', color: '#c99aff' },
+  heart:  { toast: '💗 Heart Coral! +1 heart!', color: '#ff9ec4' },
+  time:   { toast: '⏳ Hourglass Pearl! -6s on the clock!', color: '#ffca7a' },
+};
+const PENALTY_INFO = {
+  urchin:    { toast: '🦔 Sea Urchin! +4s on the clock!', color: '#ff6b6b' },
+  whirlpool: { toast: '🌪 Whirlpool! Swept back toward the start, +2s!', color: '#b18cff' },
+  kelp:      { toast: '🌿 Kelp Snare! Slowed for 6s!', color: '#8fe388' },
+  ink:       { toast: '🦑 Ink Cloud! Vision shrinks for 7s!', color: '#d7c8ff' },
+};
+function applyReward(kind) {
+  const p = state.player, now = performance.now();
+  if (kind === 'star') { state.bonusScore += 250; popup(p.x, p.y, '+250', '#ffd76a'); audio.reward(); }
+  else if (kind === 'boost') { state.boostUntil = now + 6000; popup(p.x, p.y, 'BOOST x1.8', '#6ef3ff'); audio.boost(); }
+  else if (kind === 'sonar') { revealAround(p.x, p.y, 7); popup(p.x, p.y, 'SONAR!', '#c99aff'); audio.reward(); }
+  else if (kind === 'heart') {
+    if (state.hearts < 5) { state.hearts++; popup(p.x, p.y, '+1 ♥', '#ff9ec4'); }
+    else { state.bonusScore += 100; popup(p.x, p.y, '+100', '#ff9ec4'); }
+    audio.reward();
+  }
+  else if (kind === 'time') { state.penalty -= 6; popup(p.x, p.y, '-6s', '#ffca7a'); audio.reward(); }
+  burst(p.x + 0.5, p.y + 0.5, REWARD_INFO[kind].color, 24);
+  showToast(REWARD_INFO[kind].toast, 2400);
+}
+function applyPenalty(kind) {
+  const p = state.player, m = state.maze, now = performance.now();
+  if (kind === 'urchin') { state.penalty += 4; popup(p.x, p.y, '+4s', '#ff6b6b'); audio.penalty(); }
+  else if (kind === 'kelp') { state.slowUntil = now + 6000; popup(p.x, p.y, 'SNARED!', '#8fe388'); audio.penalty(); }
+  else if (kind === 'ink') { state.inkUntil = now + 7000; popup(p.x, p.y, 'INKED!', '#d7c8ff'); audio.penalty(); }
+  else if (kind === 'whirlpool') {
+    state.penalty += 2;
+    const path = findPath(m.start.x, m.start.y, p.x, p.y);
+    if (path.length >= 5) {
+      let wx = m.start.x, wy = m.start.y;
+      const back = Math.floor(path.length * 0.4);
+      for (let i = 0; i < back; i++) { wx += path[i].dx; wy += path[i].dy; }
+      popup(p.x, p.y, 'WARPED!', '#b18cff');
+      p.x = p.px = wx; p.y = p.py = wy;
+      state.queue = []; state.moveFrom = state.moveTo = null; state.moveT = 1;
+      revealAround(p.x, p.y, visionRadius());
+    } else popup(p.x, p.y, '+2s', '#b18cff');
+    audio.warp();
+  }
+  burst(p.x + 0.5, p.y + 0.5, PENALTY_INFO[kind].color, 20);
+  showToast(PENALTY_INFO[kind].toast, 2400);
+}
+
 function onArrive() {
   const p = state.player, m = state.maze, k = cellKey(p.x, p.y);
-  revealAround(p.x, p.y, 2);
+  revealAround(p.x, p.y, visionRadius());
+  if (state.rewardsLeft.has(k)) { const kind = state.rewardsLeft.get(k); state.rewardsLeft.delete(k); applyReward(kind); }
+  if (state.penaltiesLeft.has(k)) { const kind = state.penaltiesLeft.get(k); state.penaltiesLeft.delete(k); applyPenalty(kind); }
   if (state.pearlsLeft.delete(k)) {
     state.pearlsGot++;
     burst(p.x + 0.5, p.y + 0.5, '#ffe9a8');
@@ -223,7 +291,7 @@ function moveJellies() {
 function scoreNow() {
   const par = LEVELS[state.level].par;
   const timeBonus = Math.max(0, Math.round(par - (state.elapsed + state.penalty))) * 10;
-  return state.pearlsGot * 100 + state.keysGot * 150 + state.hearts * 150 + (state.screen === 'win' ? timeBonus : 0);
+  return state.pearlsGot * 100 + state.keysGot * 150 + state.hearts * 150 + state.bonusScore + (state.screen === 'win' ? timeBonus : 0);
 }
 
 function winLevel() {
@@ -256,6 +324,16 @@ function updateHud() {
   document.getElementById('hudGate').classList.toggle('gate-open', gateOpen());
   document.getElementById('hudHearts').textContent = '♥'.repeat(Math.max(0, state.hearts)) + '♡'.repeat(Math.max(0, 3 - state.hearts));
   document.getElementById('hudScore').textContent = scoreNow();
+  const fx = document.getElementById('hudEffects');
+  if (fx) {
+    const now = performance.now(), chips = [];
+    const secs = (until) => Math.ceil((until - now) / 1000) + 's';
+    if (now < state.boostUntil) chips.push('<span class="effect-chip is-good">🌀 Current boost ' + secs(state.boostUntil) + '</span>');
+    if (now < state.slowUntil) chips.push('<span class="effect-chip is-bad">🌿 Kelp snare ' + secs(state.slowUntil) + '</span>');
+    if (now < state.inkUntil) chips.push('<span class="effect-chip is-bad">🦑 Ink cloud ' + secs(state.inkUntil) + '</span>');
+    if (state.bonusScore > 0) chips.push('<span class="effect-chip is-good">⭐ Bonus +' + state.bonusScore + '</span>');
+    fx.innerHTML = chips.join('');
+  }
 }
 
 // ---------- rendering ----------
@@ -284,6 +362,14 @@ function drawMaze(t) {
   for (const k of state.pearlsLeft) {
     const [x, y] = k.split(',').map(Number);
     if (state.explored.has(k)) drawPearl(ctx, ox + (x + 0.5) * s, oy + (y + 0.5) * s, s, t);
+  }
+  for (const [k, kind] of state.rewardsLeft) {
+    const [x, y] = k.split(',').map(Number);
+    if (state.explored.has(k)) drawRewardTile(ctx, ox + (x + 0.5) * s, oy + (y + 0.5) * s, s, t, kind);
+  }
+  for (const [k, kind] of state.penaltiesLeft) {
+    const [x, y] = k.split(',').map(Number);
+    if (state.explored.has(k)) drawPenaltyTile(ctx, ox + (x + 0.5) * s, oy + (y + 0.5) * s, s, t, kind);
   }
   for (const j of state.jellies) {
     if (state.explored.has(cellKey(j.x, j.y)) || state.explored.has(cellKey(Math.round(j.px), Math.round(j.py))))
@@ -326,6 +412,27 @@ function drawMaze(t) {
     ctx.fill();
     ctx.restore();
   }
+  // Floating score popups: the road's rewards and traps, in writing.
+  for (const pp of state.popups) {
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, pp.life);
+    ctx.font = '900 ' + Math.max(15, s * 0.52) + 'px system-ui, sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(2,16,28,.9)';
+    const rise = (1.6 - pp.life) * s * 0.55;
+    ctx.strokeText(pp.text, ox + pp.x * s, oy + pp.y * s - rise);
+    ctx.fillStyle = pp.color;
+    ctx.fillText(pp.text, ox + pp.x * s, oy + pp.y * s - rise);
+    ctx.restore();
+  }
+  if (effectActive(state.inkUntil)) {
+    const g = ctx.createRadialGradient(canvas.width / 2, canvas.height / 2, canvas.height * 0.18,
+      canvas.width / 2, canvas.height / 2, canvas.height * 0.72);
+    g.addColorStop(0, 'rgba(10,4,24,0)');
+    g.addColorStop(1, 'rgba(10,4,24,.78)');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
   drawBubbles(ctx, canvas.width, canvas.height, t);
 }
 
@@ -357,6 +464,8 @@ function drawMinimap() {
   };
   if (state.explored.has(cellKey(m.exit.x, m.exit.y))) dot(m.exit.x, m.exit.y, '#ffd76a', s * 0.42);
   for (const k of state.keysLeft) { const [x, y] = k.split(',').map(Number); if (state.explored.has(k)) dot(x, y, '#7df9ff', s * 0.34); }
+  for (const k of state.rewardsLeft.keys()) { const [x, y] = k.split(',').map(Number); if (state.explored.has(k)) dot(x, y, '#ffd76a', s * 0.3); }
+  for (const k of state.penaltiesLeft.keys()) { const [x, y] = k.split(',').map(Number); if (state.explored.has(k)) dot(x, y, '#ff5252', s * 0.3); }
   for (const j of state.jellies) if (state.explored.has(cellKey(j.x, j.y))) dot(j.x, j.y, '#ff7d9c', s * 0.3);
   dot(state.player.x, state.player.y, '#ffffff', s * 0.4);
   mctx.strokeStyle = '#123'; mctx.lineWidth = 1;
@@ -377,6 +486,8 @@ function showTitleOverlay() {
     '<h1 class="title-name">TIDEGLASS<br>REEF</h1>' +
     '<p class="how-to">Swim the coral maze. Collect every <b>🗝 tide key</b> to open the ' +
     '<b>golden EXIT gate</b>, gather <b>🦪 pearls</b>, dodge <b>🪼 jellyfish</b>.<br>' +
+    'The road itself pays and bites: grab <b>⭐ bonus stars</b>, ride <b>🌀 tailwind currents</b>, ' +
+    'but mind the <b>🦔 urchins</b> and <b>🌪 whirlpools</b>!<br>' +
     'Your <b>🗺 map fills in</b> as you explore — beat the par time!</p>' +
     '<button class="btn btn-primary" id="btnPlay">▶ &nbsp;Play Level 1</button>' +
     '<div class="level-select">' + levelButtons() + '</div>' +
@@ -408,8 +519,8 @@ function showWinOverlay(stars, total) {
     '<div class="stat-grid">' +
     '<div class=\"stat\"><span class=\"stat-label\">⏱ TIME</span><span class=\"stat-value\">' + formatTime(total) + '</span><small>par ' + formatTime(LEVELS[state.level].par) + '</small></div>' +
     '<div class=\"stat\"><span class=\"stat-label\">👣 STEPS</span><span class=\"stat-value\">' + state.steps + '</span><small>shortest ' + m.solutionLength + '</small></div>' +
-    '<div class=\"stat\"><span class=\"stat-label\">🦪 PEARLS</span><span class=\"stat-value\">' + state.pearlsGot + '/' + m.pearlCells.length + '</span><small>hearts ' + state.hearts + '/3</small></div>' +
-    '<div class=\"stat\"><span class=\"stat-label\">🏆 SCORE</span><span class=\"stat-value\">' + scoreNow() + '</span><small>best ' + formatTime(state.best[state.level] || total) + '</small></div>' +
+    '<div class=\"stat\"><span class=\"stat-label\">🦪 PEARLS</span><span class=\"stat-value\">' + state.pearlsGot + '/' + m.pearlCells.length + '</span><small>hearts ' + state.hearts + ' left</small></div>' +
+    '<div class=\"stat\"><span class=\"stat-label\">🏆 SCORE</span><span class=\"stat-value\">' + scoreNow() + '</span><small>road bonus +' + state.bonusScore + ' · best ' + formatTime(state.best[state.level] || total) + '</small></div>' +
     '</div>' +
     (last
       ? '<button class="btn btn-primary" id="btnNext">🪸 Play Again — Level 1</button>'
@@ -518,10 +629,10 @@ function applyShotPreset() {
   const shot = new URLSearchParams(location.search).get('shot');
   if (!shot) return false;
   if (shot === 'title') { startLevel(1, 424242); presetReveal(26); showTitleOverlay(); }
-  else if (shot === 'explore') { presetProgress(1, 424242, 38, 38, 47); if (state.keysGot === 0 && state.keysLeft.size > 1) { state.keysLeft.delete([...state.keysLeft][0]); state.keysGot = 1; } revealAround(state.player.x, state.player.y, 2); updateHud(); showToast('🗝 Tide key! ' + state.keysGot + '/' + totalKeys() + ' — find the rest to open the EXIT gate.', 60000); }
-  else if (shot === 'deep') { presetProgress(3, 987654, 62, 96, 118); state.keysGot = totalKeys(); state.keysLeft.clear(); showToast('✨ All tide keys found — the EXIT gate is OPEN!', 60000); updateHud(); }
+  else if (shot === 'explore') { presetProgress(1, 424242, 38, 38, 47); if (state.keysGot === 0 && state.keysLeft.size > 1) { state.keysLeft.delete([...state.keysLeft][0]); state.keysGot = 1; } revealAround(state.player.x, state.player.y, 2); state.bonusScore = 250; state.boostUntil = performance.now() + 5200; popup(state.player.x, state.player.y, '+250', '#ffd76a'); state.popups[0].life = 4; updateHud(); showToast('⭐ Golden Starfish! +250 — ride the 🌀 current, dodge the 🦔 urchins!', 60000); }
+  else if (shot === 'deep') { presetProgress(3, 987654, 62, 96, 118); state.keysGot = totalKeys(); state.keysLeft.clear(); state.bonusScore = 500; state.boostUntil = performance.now() + 4100; popup(state.player.x, state.player.y, 'BOOST x1.8', '#6ef3ff'); state.popups[0].life = 4; showToast('✨ All tide keys found — the EXIT gate is OPEN!', 60000); updateHud(); }
   else if (shot === 'win') {
-    presetProgress(2, 13579, 999, 71, 84);
+    presetProgress(2, 13579, 999, 71, 84); state.bonusScore = 500;
     state.pearlsGot = state.maze.pearlCells.length; state.pearlsLeft.clear();
     state.keysGot = totalKeys(); state.keysLeft.clear();
     state.player.x = state.player.px = state.maze.exit.x;
@@ -556,7 +667,7 @@ function frame(ts) {
   if (state.screen === 'playing') {
     state.elapsed += dt;
     if (state.moveT < 1) {
-      state.moveT = Math.min(1, state.moveT + dt * 1000 / STEP_MS);
+      state.moveT = Math.min(1, state.moveT + dt * 1000 * speedFactor() / STEP_MS);
       const a = state.moveFrom, b = state.moveTo, e = state.moveT;
       state.player.px = a.x + (b.x - a.x) * e;
       state.player.py = a.y + (b.y - a.y) * e;
@@ -578,6 +689,7 @@ function frame(ts) {
     if (Math.floor(t * 4) !== Math.floor((t - dt) * 4)) updateHud();
   }
   state.particles = state.particles.filter((pt) => (pt.life -= dt * 1.4) > 0);
+  state.popups = state.popups.filter((pp) => (pp.life -= dt) > 0);
   for (const pt of state.particles) { pt.x += pt.vx * dt; pt.y += pt.vy * dt - dt * 0.3; }
   if (ts > state.toastUntil) toastEl.classList.remove('is-visible');
   if (state.maze) { drawMaze(t); drawMinimap(); }

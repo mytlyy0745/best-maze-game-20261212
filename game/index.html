@@ -15,7 +15,7 @@
   <aside id="panel">
     <header class="panel-header">
       <h1 class="panel-title">🪸 TIDEGLASS REEF</h1>
-      <p class="panel-subtitle"><span id="hudHearts">♥♥♥</span> · SCORE <b id="hudScore">0</b></p>
+      <p class="panel-subtitle"><span id="hudHearts">♥♥♥</span><span class="score-readout">· SCORE <b id="hudScore">0</b></span></p>
       <p class="level-name" id="hudLevel">Level 1 · Shallow Reef</p>
     </header>
     <section class="hud">
@@ -40,22 +40,29 @@
         <span class="hud-note" id="hudGate">gate locked</span>
       </div>
     </section>
+    <!-- Active road effects (boost / snare / ink / bonus) as chips;
+         one row of height is always reserved so the panel never jumps. -->
+    <div id="hudEffects" aria-live="polite"></div>
     <section class="minimap-wrap">
       <p class="minimap-label">🗺 Map · fills as you go</p>
-      <canvas id="minimap" width="272" height="164"></canvas>
+      <canvas id="minimap" width="272" height="132"></canvas>
     </section>
     <ul id="legend">
       <li class="legend-item"><span class="legend-icon legend-exit"></span>EXIT gate</li>
       <li class="legend-item"><span class="legend-icon legend-key"></span>tide key</li>
       <li class="legend-item"><span class="legend-icon legend-pearl"></span>pearl</li>
       <li class="legend-item"><span class="legend-icon legend-jelly"></span>jellyfish</li>
+      <li class="legend-item is-reward"><span class="legend-icon legend-star"></span>bonus star</li>
+      <li class="legend-item is-reward"><span class="legend-icon legend-boost"></span>current boost</li>
+      <li class="legend-item is-trap"><span class="legend-icon legend-urchin"></span>urchin trap</li>
+      <li class="legend-item is-trap"><span class="legend-icon legend-whirlpool"></span>whirlpool</li>
     </ul>
     <div class="btn-row">
       <button class="btn btn-ghost" id="btnPause" type="button">⏸ Pause</button>
       <button class="btn btn-ghost" id="btnRestart" type="button">↻ Restart</button>
       <button class="btn btn-ghost is-on" id="btnSound" type="button">🔊 Sound</button>
     </div>
-    <p class="controls-hint">⌨ <b>WASD / Arrows</b> · 🖱 <b>Click a cell</b> to swim there</p>
+    <p class="controls-hint">⌨ <b>WASD / Arrows</b> · 🖱 <b>Click a cell</b> to swim</p>
   </aside>
   <div id="overlay" class="hidden"></div>
 </div>

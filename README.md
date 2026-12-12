@@ -17,6 +17,13 @@ server) and play.
   explore**, marking keys, jellyfish and the exit once seen.
 - **Run:** every run is **timed and step-counted** against a par time.
   Pearls score +100; jellyfish stings cost a heart and +5 seconds.
+- **Road bonuses & traps:** the corridors themselves pay and bite.
+  Grab glowing **⭐ golden starfish** (+250), ride **🌀 tailwind currents**
+  (speed x1.8), pop **🔮 sonar shells** to light up the reef, collect
+  **💗 heart coral** and **⏳ hourglass pearls** (-6s) — but route around
+  **🦔 sea urchins** (+4s), **🌪 whirlpools** (swept back toward the
+  start), **🌿 kelp snares** (slowed) and **🦑 ink clouds** (vision
+  shrinks). Every detour is a risk-vs-reward call against the par clock.
 - **Levels:** 5 reefs from Shallow Reef (13×9) to Tideglass Heart (25×17),
   with more keys, pearls and jellyfish; star rating and best times saved.
 
@@ -31,9 +38,9 @@ server) and play.
 - `game/index.html` — page shell and HUD markup
 - `game/style.css` — glassy deep-sea UI
 - `game/src/maze.js` — level table and seeded maze generation
-- `game/src/render.js` — canvas art: reef, pearls, keys, gate, jellyfish
+- `game/src/render.js` — canvas art: reef, pearls, keys, gate, jellyfish, road bonus/trap tiles
 - `game/src/audio.js` — WebAudio-synthesized music and sound effects
-- `game/src/game.js` — state machine, input, fog, jellyfish AI, scoring
+- `game/src/game.js` — state machine, input, fog, jellyfish AI, road rewards & penalties, scoring
 - `main.ts` — hand-in program: copies `game/` + `screenshots/` to the
   output directory and writes `dossier.json` via `vendor/makefun-game.ts`
 

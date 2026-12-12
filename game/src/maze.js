@@ -3,6 +3,8 @@
 // Pure logic: no DOM, no network, no libraries. Everything is driven by a
 // seeded RNG, so the same (levelIndex, seed) pair always builds the exact
 // same reef — that is what makes screenshot states and replays stable.
+// Corridors also carry road tiles: glowing rewards to chase and penalty
+// traps to route around, so every path choice is risk versus reward.
 //
 // Wall encoding (one integer per cell, row-major):
 //   N = 1, E = 2, S = 4, W = 8   (bit set = wall present on that side)
@@ -14,13 +16,16 @@ export const WALL_W = 8;
 
 // Five dives, shallow to abyssal. `par` is the target clear time in
 // seconds used by the star rating; it grows with maze area, key count,
-// and jellyfish pressure rather than raw size alone.
+// and jellyfish pressure rather than raw size alone. `rewards` and
+// `penalties` count the road tiles scattered through the corridors:
+// both climb by one per dive, so deeper reefs offer more to chase and
+// more to dodge in roughly equal measure.
 export const LEVELS = [
-  { name: 'Shallow Reef',    cols: 13, rows: 9,  keys: 1, pearls: 8,  jellies: 1, par: 45 },
-  { name: 'Coral Gardens',   cols: 17, rows: 11, keys: 2, pearls: 12, jellies: 2, par: 75 },
-  { name: 'Kelp Hollow',     cols: 19, rows: 13, keys: 2, pearls: 16, jellies: 3, par: 105 },
-  { name: 'Abyssal Trench',  cols: 21, rows: 15, keys: 3, pearls: 20, jellies: 4, par: 140 },
-  { name: 'Tideglass Heart', cols: 25, rows: 17, keys: 3, pearls: 26, jellies: 5, par: 180 },
+  { name: 'Shallow Reef',    cols: 13, rows: 9,  keys: 1, pearls: 8,  jellies: 1, rewards: 4, penalties: 3, par: 45 },
+  { name: 'Coral Gardens',   cols: 17, rows: 11, keys: 2, pearls: 12, jellies: 2, rewards: 5, penalties: 4, par: 75 },
+  { name: 'Kelp Hollow',     cols: 19, rows: 13, keys: 2, pearls: 16, jellies: 3, rewards: 6, penalties: 5, par: 105 },
+  { name: 'Abyssal Trench',  cols: 21, rows: 15, keys: 3, pearls: 20, jellies: 4, rewards: 7, penalties: 6, par: 140 },
+  { name: 'Tideglass Heart', cols: 25, rows: 17, keys: 3, pearls: 26, jellies: 5, rewards: 8, penalties: 7, par: 180 },
 ];
 
 // Fraction of cells' worth of extra internal walls knocked down after the
@@ -214,17 +219,29 @@ function pickExitIndex(distFromStart, rng) {
 // base desirability plus distance to everything already chosen — is
 // highest. `minDistToChosen` is maintained with one BFS per pick, so
 // spacing is measured in real swim steps, not straight-line distance.
-function greedySpread({ walls, cols, rows, count, candidates, baseScore, rng }) {
+// Optional `anchors` are cells chosen by an earlier pass (e.g. the
+// early road tiles): new picks also spread away from them, without
+// the anchors themselves being returned.
+function greedySpread({ walls, cols, rows, count, candidates, baseScore, rng, anchors = [] }) {
   const jitter = new Map(candidates.map((i) => [i, rng() * 0.08]));
   const minDistToChosen = new Array(cols * rows).fill(Infinity);
   const chosen = [];
   const pool = new Set(candidates);
 
+  for (const anchor of anchors) {
+    const dist = bfsDistances(walls, cols, rows, anchor);
+    for (let i = 0; i < dist.length; i++) {
+      if (dist[i] >= 0 && dist[i] < minDistToChosen[i]) {
+        minDistToChosen[i] = dist[i];
+      }
+    }
+  }
+
   while (chosen.length < count && pool.size > 0) {
     let bestIndex = -1;
     let bestScore = -Infinity;
     for (const index of pool) {
-      const spread = chosen.length === 0
+      const spread = chosen.length === 0 && anchors.length === 0
         ? 0
         : Math.min(minDistToChosen[index], 40) / 40;
       const score = baseScore(index) + spread * 0.9 + jitter.get(index);
@@ -303,6 +320,126 @@ function pickJellyCells(ctx, count, exitIndex, solutionLength) {
 }
 
 // ---------------------------------------------------------------------------
+// Placement: road rewards & penalties
+// ---------------------------------------------------------------------------
+
+// Road tiles turn corridors into decisions: rewards are worth a detour,
+// penalties are worth routing around. Every level guarantees one star,
+// one boost, one urchin, and one whirlpool; the remaining kinds are
+// drawn from these weighted pools (seeded shuffle, so the mix varies
+// per run). Weights keep the strongest effects rare: extra boosts and
+// whirlpools appear half as often as the everyday tiles, and heart
+// coral only joins from the second dive, once jellyfish pressure makes
+// a spare heart meaningful.
+const REWARD_FILL_POOL = ['sonar', 'time', 'star', 'sonar', 'heart', 'boost', 'time', 'star'];
+const PENALTY_FILL_POOL = ['kelp', 'ink', 'urchin', 'kelp', 'ink', 'whirlpool', 'urchin'];
+
+// The opening band: close enough that the first route choice already
+// involves a tile (and a screenshot of the spawn area shows them), far
+// enough that nothing triggers in the first few steps.
+const ROAD_TILE_MIN_DIST = 4;
+const ROAD_TILE_EARLY_MAX_DIST = 14;
+
+// Draws `count` kinds from a weighted pool by shuffling copies of it,
+// so proportions hold over a level while order stays seed-dependent.
+function drawFillKinds(pool, count, rng) {
+  const kinds = [];
+  while (kinds.length < count) {
+    kinds.push(...shuffleInPlace([...pool], rng));
+  }
+  return kinds.slice(0, count);
+}
+
+// Picks road-tile cells inside one swim-distance band. Corridor cells
+// (open degree >= 2) are strongly preferred — a tile in a dead end is
+// no decision at all, since you only enter it on purpose — so the
+// degree floor relaxes only when a band cannot fit the tiles, and the
+// band itself widens only as a last resort. In practice the first
+// stage always fits; the ladder exists so counts can never break.
+function pickRoadTileCells(ctx, count, { minDist, maxDist, anchors, baseScore }) {
+  const { walls, cols, rows, distFromStart, occupied, rng } = ctx;
+  const stages = [
+    { minDegree: 2, lo: minDist, hi: maxDist },
+    { minDegree: 1, lo: minDist, hi: maxDist },
+    { minDegree: 2, lo: ROAD_TILE_MIN_DIST, hi: Infinity },
+    { minDegree: 1, lo: ROAD_TILE_MIN_DIST, hi: Infinity },
+  ];
+  let candidates = [];
+  for (const stage of stages) {
+    candidates = [];
+    for (let i = 0; i < cols * rows; i++) {
+      if (occupied.has(i)) continue;
+      if (distFromStart[i] < stage.lo || distFromStart[i] > stage.hi) continue;
+      if (openDegree(walls, i) < stage.minDegree) continue;
+      candidates.push(i);
+    }
+    if (candidates.length >= count) break;
+  }
+  return greedySpread({ walls, cols, rows, count, candidates, baseScore, rng, anchors });
+}
+
+// Places all reward and penalty tiles for one level. Two rewards and
+// one penalty land in the early band, pinned to star / boost / urchin
+// so the opening minutes teach the core loop: chase the glow, dodge
+// the spikes. The rest spread through the deep water (whirlpool
+// guaranteed among them), anchored on the early tiles so the whole
+// set stays evenly distributed instead of clustering. Runs after
+// keys, pearls, and jellyfish, so their placement — and the RNG
+// stream they consumed — is exactly what it was before road tiles.
+function placeRoadTiles(ctx, levelIndex, rewardCount, penaltyCount) {
+  const { walls, cols, distFromStart, occupied, rng } = ctx;
+
+  // Junctions (degree 3-4) read best and force a real route choice,
+  // so they earn a small bonus in both bands.
+  const junctionBonus = (index) => Math.max(0, openDegree(walls, index) - 2) * 0.15;
+  // Early tiles favour the middle of the band: visible soon, but not
+  // stepped on before the player has seen the first fork.
+  const earlyScore = (index) =>
+    0.35 * (1 - Math.abs(distFromStart[index] - 9) / 10) + junctionBonus(index);
+  // Deep tiles pull toward deeper water, where the bigger risks and
+  // the exit run live.
+  const deepScore = (index) =>
+    Math.min(distFromStart[index], 45) / 45 * 0.45 + junctionBonus(index);
+
+  const earlyIndexes = pickRoadTileCells(ctx, 3, {
+    minDist: ROAD_TILE_MIN_DIST,
+    maxDist: ROAD_TILE_EARLY_MAX_DIST,
+    anchors: [],
+    baseScore: earlyScore,
+  });
+  earlyIndexes.forEach((i) => occupied.add(i));
+
+  const deepCount = rewardCount + penaltyCount - 3;
+  const deepIndexes = pickRoadTileCells(ctx, deepCount, {
+    minDist: ROAD_TILE_EARLY_MAX_DIST + 1,
+    maxDist: Infinity,
+    anchors: earlyIndexes,
+    baseScore: deepScore,
+  });
+  deepIndexes.forEach((i) => occupied.add(i));
+
+  // Which specific cell is a reward versus a penalty is shuffled, so
+  // the greedy pick order never biases one kind toward better spots.
+  shuffleInPlace(earlyIndexes, rng);
+  shuffleInPlace(deepIndexes, rng);
+  const rewardIndexes = [...earlyIndexes.slice(0, 2), ...deepIndexes.slice(0, rewardCount - 2)];
+  const penaltyIndexes = [earlyIndexes[2], ...deepIndexes.slice(rewardCount - 2)];
+
+  const rewardPool = levelIndex === 0
+    ? REWARD_FILL_POOL.filter((kind) => kind !== 'heart')
+    : REWARD_FILL_POOL;
+  const rewardKinds = ['star', 'boost', ...drawFillKinds(rewardPool, rewardCount - 2, rng)];
+  const penaltyKinds = ['urchin', 'whirlpool', ...drawFillKinds(PENALTY_FILL_POOL, penaltyCount - 2, rng)];
+
+  const toTiles = (indexes, kinds) =>
+    indexes.map((index, i) => ({ ...cellCoords(cols, index), kind: kinds[i] }));
+  return {
+    rewardCells: toTiles(rewardIndexes, rewardKinds),
+    penaltyCells: toTiles(penaltyIndexes, penaltyKinds),
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
@@ -310,7 +447,7 @@ function pickJellyCells(ctx, count, exitIndex, solutionLength) {
 // stray UI value can never crash a run; `seed` may be a number or string.
 export function generateMaze(levelIndex, seed) {
   const level = Math.max(0, Math.min(LEVELS.length - 1, Math.floor(levelIndex) || 0));
-  const { cols, rows, keys, pearls, jellies } = LEVELS[level];
+  const { cols, rows, keys, pearls, jellies, rewards, penalties } = LEVELS[level];
   const rng = createRng(level, seed);
 
   const walls = carvePerfectMaze(cols, rows, rng);
@@ -335,6 +472,11 @@ export function generateMaze(levelIndex, seed) {
   pearlIndexes.forEach((i) => occupied.add(i));
 
   const jellyIndexes = pickJellyCells(ctx, jellies, exitIndex, solutionLength);
+  jellyIndexes.forEach((i) => occupied.add(i));
+
+  // Road tiles go last: they fill the corridors the older placements
+  // left free, never displacing a key, pearl, or jellyfish.
+  const { rewardCells, penaltyCells } = placeRoadTiles(ctx, level, rewards, penalties);
 
   const toCells = (indexes) => indexes.map((i) => cellCoords(cols, i));
   return {
@@ -346,6 +488,8 @@ export function generateMaze(levelIndex, seed) {
     keyCells: toCells(keyIndexes),
     pearlCells: toCells(pearlIndexes),
     jellyCells: toCells(jellyIndexes),
+    rewardCells,
+    penaltyCells,
     solutionLength,
   };
 }

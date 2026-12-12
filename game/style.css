@@ -18,7 +18,9 @@
    Panel header
      .panel-header        wrapper for title + level
      .panel-title         "TIDEGLASS REEF" (alias: .game-title)
-     .panel-subtitle      small tagline under the title
+     .panel-subtitle      hearts (left, fits 5) + score readout row
+     #hudHearts           heart glyphs, coral glow, never shrinks
+     .score-readout       "· SCORE 1234" beside the hearts
      .level-name          current level pill (alias id: #levelName)
 
    HUD (2x2 grid — TIMER / STEPS / PEARLS / KEYS, big tabular numbers)
@@ -33,14 +35,28 @@
      .key-icon            one key; .is-collected = lit gold,
                           .is-missing = dimmed
 
+   Effects row (road bonuses & traps, chips injected by game.js)
+     #hudEffects          chip row under .hud; one row of height is
+                          always reserved (no layout jump when empty),
+                          extra chip rows eat the panel's spare gap
+     .effect-chip         pill badge, e.g. "Current boost 6s"
+       .is-good           teal reward chip (boost / bonus)
+       .is-bad            red-violet penalty chip (kelp snare / ink)
+
    Minimap + legend
      .minimap-wrap        card wrapper (alias id: #minimapWrap)
      .minimap-label       "MAP — fills as you explore"
-     #minimap             minimap canvas (suggest width=272 height=164)
-     #legend              2x2 legend grid
-     .legend-item         icon + text row
-     .legend-icon         glowing dot; variants:
+     #minimap             minimap canvas (suggest width=272 height=132)
+     #legend              2-column legend grid, 8 items / 4 rows:
+                          exit+key, pearl+jelly, rewards, traps
+     .legend-item         icon + text row; .is-reward warm tint,
+                          .is-trap warning tint
+     .legend-icon         glowing CSS-drawn icon; variants:
        .legend-key .legend-pearl .legend-jelly .legend-exit
+       .legend-star       gold starfish (clip-path star)
+       .legend-boost      cyan double chevron (tailwind current)
+       .legend-urchin     dark spiky ball, red core + warning ring
+       .legend-whirlpool  violet pinwheel, slowly spinning
 
    Buttons + hints
      .btn-row             horizontal button group
@@ -91,9 +107,10 @@
              <span class="hud-value"><span class="key-icons">
                <span class="key-icon is-missing">⚷</span></span></span></div>
          </section>
+         <div id="hudEffects"></div>
          <section class="minimap-wrap">
            <p class="minimap-label">Map — fills as you explore</p>
-           <canvas id="minimap" width="272" height="164"></canvas>
+           <canvas id="minimap" width="272" height="132"></canvas>
          </section>
          <ul id="legend">
            <li class="legend-item"><span class="legend-icon legend-key"></span>Key</li>
@@ -276,11 +293,13 @@ button {
   flex-basis: 25cqw;
   display: flex;
   flex-direction: column;
+  /* space-between: spare height spreads into the gaps, so a second
+     row of effect chips is absorbed instead of pushing content out */
   justify-content: space-between;
-  gap: 12px;
-  gap: 0.94cqw;
-  padding: 20px 20px 18px;
-  padding: 1.56cqw 1.56cqw 1.41cqw;
+  gap: 7px;
+  gap: 0.55cqw;
+  padding: 14px 18px 12px;
+  padding: 1.09cqw 1.41cqw 0.94cqw;
   overflow-x: hidden;
   overflow-y: auto;
   scrollbar-width: none;
@@ -339,11 +358,12 @@ button {
 .panel-title,
 .game-title {
   margin: 0;
-  font-size: 30px;
-  font-size: 2.34cqw;
+  font-size: 25px;
+  font-size: 1.95cqw;
   font-weight: 900;
   line-height: 1.04;
-  letter-spacing: 0.045em;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
   text-transform: uppercase;
   color: var(--foam);
   background: linear-gradient(92deg, #ffffff 8%, #a9f2ff 42%, var(--teal) 78%, #8ff5d2);
@@ -353,15 +373,43 @@ button {
   filter: drop-shadow(0 2px 12px rgba(31, 214, 193, 0.35));
 }
 
+/* Hearts + score: flex row so five hearts (heart-coral bonus caps at
+   5) always fit at full size and never squeeze the score readout. */
 .panel-subtitle {
-  margin: 5px 0 0;
-  margin-top: 0.39cqw;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  gap: 0.63cqw;
+  margin: 4px 0 0;
+  margin-top: 0.31cqw;
   font-size: 11.5px;
   font-size: 0.9cqw;
   font-weight: 600;
+  line-height: 1.2;
   letter-spacing: 0.22em;
   text-transform: uppercase;
   color: var(--muted);
+  white-space: nowrap;
+}
+
+#hudHearts {
+  flex: 0 0 auto;
+  font-size: 16px;
+  font-size: 1.25cqw;
+  letter-spacing: 0.14em;
+  color: #ff8fa3;
+  text-shadow: 0 0 10px rgba(255, 122, 150, 0.75);
+}
+
+.score-readout {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.score-readout b {
+  font-variant-numeric: tabular-nums;
+  color: var(--gold);
+  text-shadow: 0 0 10px rgba(255, 207, 92, 0.55);
 }
 
 .level-name,
@@ -370,10 +418,10 @@ button {
   align-items: center;
   gap: 7px;
   gap: 0.55cqw;
-  margin: 10px 0 0;
-  margin-top: 0.78cqw;
-  padding: 5px 13px;
-  padding: 0.39cqw 1.02cqw;
+  margin: 7px 0 0;
+  margin-top: 0.55cqw;
+  padding: 4px 13px;
+  padding: 0.31cqw 1.02cqw;
   border: 1px solid rgba(255, 207, 92, 0.45);
   border-radius: 999px;
   background: linear-gradient(160deg, rgba(255, 207, 92, 0.16), rgba(255, 207, 92, 0.05));
@@ -414,10 +462,8 @@ button {
   justify-content: center;
   gap: 3px;
   gap: 0.23cqw;
-  min-height: 76px;
-  min-height: 5.94cqw;
-  padding: 11px 14px 11px 17px;
-  padding: 0.86cqw 1.09cqw 0.86cqw 1.33cqw;
+  padding: 8px 12px 8px 15px;
+  padding: 0.63cqw 0.94cqw 0.63cqw 1.17cqw;
   overflow: hidden;
   border: 1px solid rgba(140, 230, 255, 0.24);
   border-radius: 15px;
@@ -485,8 +531,8 @@ button {
 }
 
 .hud-value {
-  font-size: 36px;
-  font-size: 2.81cqw;
+  font-size: 30px;
+  font-size: 2.34cqw;
   font-weight: 850;
   line-height: 1.02;
   letter-spacing: 0.015em;
@@ -540,8 +586,8 @@ button {
 /* ---------- Minimap ---------- */
 .minimap-wrap,
 #minimapWrap {
-  padding: 11px 12px 12px;
-  padding: 0.86cqw 0.94cqw 0.94cqw;
+  padding: 9px 11px 10px;
+  padding: 0.7cqw 0.86cqw 0.78cqw;
   border: 1px solid rgba(140, 230, 255, 0.24);
   border-radius: 16px;
   border-radius: 1.25cqw;
@@ -556,8 +602,8 @@ button {
   align-items: center;
   gap: 8px;
   gap: 0.63cqw;
-  margin: 0 0 8px;
-  margin-bottom: 0.63cqw;
+  margin: 0 0 6px;
+  margin-bottom: 0.47cqw;
   font-size: 11.5px;
   font-size: 0.9cqw;
   font-weight: 800;
@@ -583,8 +629,8 @@ button {
 #minimap {
   display: block;
   width: 100%;
-  height: 164px;
-  height: 12.81cqw;
+  height: 132px;
+  height: 10.31cqw;
   border: 1px solid rgba(120, 220, 250, 0.35);
   border-radius: 10px;
   border-radius: 0.78cqw;
@@ -597,24 +643,27 @@ button {
 }
 
 /* ---------- Legend ---------- */
+/* 8 items in 2 columns x 4 rows: gate/key, pearl/jelly, then the road
+   rewards (star, boost) and road traps (urchin, whirlpool). Compact
+   rows keep the whole panel inside the 720px design height. */
 #legend {
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 8px 14px;
-  gap: 0.63cqw 1.09cqw;
+  gap: 6px 12px;
+  gap: 0.47cqw 0.94cqw;
   margin: 0;
-  padding: 2px 4px;
-  padding: 0.16cqw 0.31cqw;
+  padding: 0 2px;
+  padding: 0 0.16cqw;
   list-style: none;
 }
 
 .legend-item {
   display: flex;
   align-items: center;
-  gap: 9px;
-  gap: 0.7cqw;
-  font-size: 13.5px;
-  font-size: 1.05cqw;
+  gap: 8px;
+  gap: 0.63cqw;
+  font-size: 13px;
+  font-size: 1.02cqw;
   font-weight: 650;
   letter-spacing: 0.03em;
   color: #d7f3fb;
@@ -625,10 +674,10 @@ button {
   flex: 0 0 auto;
   display: inline-grid;
   place-items: center;
-  width: 19px;
-  width: 1.48cqw;
-  height: 19px;
-  height: 1.48cqw;
+  width: 17px;
+  width: 1.33cqw;
+  height: 17px;
+  height: 1.33cqw;
   border-radius: 50%;
   font-size: 12px;
   font-size: 0.94cqw;
@@ -657,6 +706,65 @@ button {
   border-radius: 0.47cqw;
   background: radial-gradient(circle at 35% 30%, #eafff2, var(--exit) 72%);
   box-shadow: 0 0 13px rgba(92, 242, 166, 0.85);
+}
+
+/* Road rewards read warm, road traps read as warnings */
+.legend-item.is-reward { color: #fff0c4; }
+.legend-item.is-trap { color: #ffc9c9; }
+
+/* Bonus star: gold starfish, clip-path star (drop-shadow follows the
+   clipped silhouette where box-shadow would draw a square) */
+.legend-star {
+  border-radius: 0;
+  background: linear-gradient(160deg, #fff3cf, var(--gold) 55%, #f5a623);
+  clip-path: polygon(50% 0%, 62% 34%, 98% 35%, 69% 57%, 79% 91%,
+    50% 70%, 21% 91%, 31% 57%, 2% 35%, 38% 34%);
+  filter: drop-shadow(0 0 5px rgba(255, 207, 92, 0.85));
+}
+
+/* Current boost: cyan double chevron, the tailwind pushing you on */
+.legend-boost {
+  border-radius: 0;
+  background: linear-gradient(90deg, var(--teal), var(--cyan));
+  clip-path: polygon(6% 8%, 42% 50%, 6% 92%, 30% 92%, 66% 50%, 30% 8%,
+    52% 8%, 88% 50%, 52% 92%, 76% 92%, 112% 50%, 76% 8%);
+  filter: drop-shadow(0 0 5px rgba(79, 216, 242, 0.85));
+}
+
+/* Urchin trap: dark spiky ball (conic spike ring behind it), red core
+   and a red warning ring — the one legend icon that should look mean */
+.legend-urchin {
+  position: relative;
+  background:
+    radial-gradient(circle, #ff5a5a 0 20%, transparent 21%),
+    radial-gradient(circle at 35% 30%, #4a4a5e, #10101c 72%);
+  box-shadow:
+    0 0 0 1.5px rgba(255, 90, 90, 0.85),
+    0 0 10px rgba(255, 90, 90, 0.55);
+}
+
+.legend-urchin::before {
+  content: "";
+  position: absolute;
+  inset: -5px;
+  z-index: -1;
+  border-radius: 50%;
+  background: repeating-conic-gradient(from 0deg,
+    #3a3a56 0deg 8deg, transparent 8deg 20deg);
+}
+
+/* Whirlpool: violet pinwheel that slowly spins, dark eye in the middle */
+.legend-whirlpool {
+  background:
+    radial-gradient(circle, #1c0b38 0 22%, transparent 23%),
+    repeating-conic-gradient(from 0deg,
+      #b78cff 0deg 42deg, rgba(90, 45, 190, 0.35) 42deg 84deg);
+  box-shadow: 0 0 11px rgba(167, 120, 255, 0.8);
+  animation: whirlpool-spin 5s linear infinite;
+}
+
+@keyframes whirlpool-spin {
+  to { transform: rotate(360deg); }
 }
 
 /* ---------- Buttons ---------- */
@@ -751,6 +859,10 @@ button {
 #panel .btn-row .btn {
   flex: 1 1 0;
   min-width: 0;
+  padding-top: 9px;
+  padding-top: 0.7cqw;
+  padding-bottom: 9px;
+  padding-bottom: 0.7cqw;
   padding-right: 6px;
   padding-right: 0.47cqw;
   padding-left: 6px;
@@ -787,16 +899,17 @@ button {
 /* ---------- Controls hint ---------- */
 .controls-hint {
   margin: 0;
-  padding: 10px 12px;
-  padding: 0.78cqw 0.94cqw;
+  padding: 7px 10px;
+  padding: 0.55cqw 0.78cqw;
   border: 1px dashed rgba(140, 230, 255, 0.28);
   border-radius: 12px;
   border-radius: 0.94cqw;
   background: rgba(3, 24, 42, 0.45);
-  font-size: 12.5px;
-  font-size: 0.98cqw;
+  font-size: 11.5px;
+  font-size: 0.9cqw;
   font-weight: 600;
   line-height: 1.45;
+  white-space: nowrap;
   letter-spacing: 0.03em;
   text-align: center;
   color: var(--mist);
@@ -1162,7 +1275,9 @@ button {
 @media (prefers-reduced-motion: reduce) {
   .overlay-card,
   .star.is-lit,
-  .hud-row.is-alert {
+  .hud-row.is-alert,
+  .legend-whirlpool,
+  .effect-chip {
     animation: none;
   }
 
@@ -1179,8 +1294,78 @@ button {
   font-size: 12px;
   font-size: 0.94cqw;
   font-weight: 650;
+  line-height: 1.25;
   color: var(--muted);
 }
 .hud-note.gate-open { color: #7df0c8; }
 .minimap-label { white-space: nowrap; overflow: hidden; }
-.hud-row { min-height: 64px; min-height: 5cqw; }
+
+/* ---------- Effects row: active road bonuses & traps ----------
+   game.js injects .effect-chip spans (boost / kelp snare / ink cloud /
+   bonus score) and clears the row when nothing is active. One chip row
+   of height is always reserved, so chips appearing or expiring never
+   shifts the minimap, legend or buttons; if chips wrap to a second
+   row, the panel's space-between gaps absorb it. */
+#hudEffects {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: flex-start;
+  gap: 6px;
+  gap: 0.47cqw;
+  min-height: 26px;
+  min-height: 2.03cqw;
+}
+
+.effect-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  gap: 0.31cqw;
+  padding: 3px 9px;
+  padding: 0.23cqw 0.7cqw;
+  border: 1px solid rgba(140, 230, 255, 0.45);
+  border-radius: 999px;
+  background: linear-gradient(160deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.04));
+  box-shadow: inset 0 1px 0 rgba(225, 250, 255, 0.2), 0 6px 16px rgba(0, 5, 14, 0.35);
+  font-size: 11px;
+  font-size: 0.86cqw;
+  font-weight: 750;
+  line-height: 1.35;
+  letter-spacing: 0.03em;
+  color: var(--foam);
+  white-space: nowrap;
+  animation: effect-chip-in 0.25s cubic-bezier(0.2, 1.2, 0.4, 1) both;
+}
+
+/* Reward running: teal-cyan glow (current boost, bonus score) */
+.effect-chip.is-good {
+  border-color: rgba(61, 240, 205, 0.7);
+  background: linear-gradient(160deg, rgba(31, 214, 193, 0.32), rgba(10, 110, 125, 0.38));
+  box-shadow:
+    inset 0 1px 0 rgba(235, 255, 250, 0.35),
+    0 0 14px rgba(31, 214, 193, 0.4),
+    0 6px 16px rgba(0, 5, 14, 0.35);
+  color: #c9fff3;
+}
+
+/* Penalty running: red-violet warning glow (kelp snare, ink cloud) */
+.effect-chip.is-bad {
+  border-color: rgba(255, 107, 107, 0.7);
+  background: linear-gradient(160deg, rgba(255, 80, 90, 0.3), rgba(90, 40, 160, 0.4));
+  box-shadow:
+    inset 0 1px 0 rgba(255, 225, 225, 0.3),
+    0 0 14px rgba(255, 90, 90, 0.4),
+    0 6px 16px rgba(0, 5, 14, 0.35);
+  color: #ffdede;
+}
+
+@keyframes effect-chip-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}

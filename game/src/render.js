@@ -1118,3 +1118,609 @@ export function drawBubbles(ctx, w, h, t) {
   }
   ctx.restore();
 }
+
+// ---------------------------------------------------------------------------
+// Road tiles — glowing rewards & dangerous penalties lying in the corridors.
+// Shape language, readable in a still screenshot:
+//   REWARD  = bright translucent disc, SOLID glowing ring, sparkles.
+//   PENALTY = dark disc, rotating DASHED warning ring, no sparkles.
+// Icons are hand-drawn paths (no emoji-font reliance). No shadowBlur here:
+// tiles can be numerous, so all glow is radial gradients via glowHalo().
+// ---------------------------------------------------------------------------
+
+// Shared glowing base disc under a road tile. `warning` switches the solid
+// reward ring for a rotating dashed hazard ring on a darker disc.
+function drawRoadTileBase(ctx, cx, cy, s, t, glowHex, ringHex, warning) {
+  const phase = cx * 0.05 + cy * 0.03; // neighbouring tiles never pulse in sync
+  const pulse = 0.5 + 0.5 * Math.sin(t * 2.6 + phase);
+  const discR = s * (0.395 + pulse * 0.018);
+
+  // Wide halo so the tile pops against any floor palette.
+  glowHalo(ctx, cx, cy, s * (0.64 + pulse * 0.07), glowHex,
+           warning ? 0.42 + pulse * 0.16 : 0.50 + pulse * 0.20);
+
+  // Expanding sonar-style pulse ring, fading as it grows.
+  const wave = ((t * 0.55 + phase * 0.16) % 1 + 1) % 1;
+  ctx.strokeStyle = rgba(ringHex, (1 - wave) * (warning ? 0.45 : 0.55));
+  ctx.lineWidth = Math.max(1.4, s * 0.032 * (1 - wave * 0.5));
+  circle(ctx, cx, cy, s * (0.40 + wave * 0.20));
+  ctx.stroke();
+
+  // Soft shadow pool, then the disc itself.
+  ctx.fillStyle = 'rgba(0,10,25,0.30)';
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + discR * 0.92, discR * 0.82, discR * 0.20, 0, 0, TAU);
+  ctx.fill();
+  const disc = ctx.createRadialGradient(
+    cx - discR * 0.35, cy - discR * 0.4, discR * 0.1, cx, cy, discR);
+  if (warning) {
+    disc.addColorStop(0, 'rgba(46,16,64,0.88)');
+    disc.addColorStop(0.72, 'rgba(24,6,38,0.92)');
+    disc.addColorStop(1, 'rgba(10,2,20,0.95)');
+  } else {
+    disc.addColorStop(0, rgba(glowHex, 0.52));
+    disc.addColorStop(0.68, rgba(glowHex, 0.30));
+    disc.addColorStop(1, rgba(glowHex, 0.14));
+  }
+  ctx.fillStyle = disc;
+  circle(ctx, cx, cy, discR);
+  ctx.fill();
+
+  // The ring: solid + white inner hairline for rewards, rotating dashes
+  // for penalties — the fastest good/bad tell at a glance.
+  ctx.lineCap = 'round';
+  if (warning) {
+    ctx.strokeStyle = rgba(ringHex, 0.95);
+    ctx.lineWidth = Math.max(2.2, s * 0.055);
+    ctx.setLineDash([s * 0.11, s * 0.07]);
+    ctx.lineDashOffset = -t * s * 0.22;
+    circle(ctx, cx, cy, discR);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.lineDashOffset = 0;
+  } else {
+    ctx.strokeStyle = rgba(ringHex, 0.95);
+    ctx.lineWidth = Math.max(2.2, s * 0.052);
+    circle(ctx, cx, cy, discR);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+    ctx.lineWidth = Math.max(1, s * 0.018);
+    circle(ctx, cx, cy, discR - s * 0.045);
+    ctx.stroke();
+  }
+  return discR;
+}
+
+// --- Reward icons -----------------------------------------------------------
+
+// Golden five-arm starfish with cream spots, gently rocking.
+function drawStarfishIcon(ctx, cx, cy, s, t) {
+  const r = s * 0.30;
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(Math.sin(t * 1.6 + cx * 0.05) * 0.12);
+  const gold = ctx.createRadialGradient(-r * 0.3, -r * 0.35, r * 0.1, 0, 0, r * 1.1);
+  gold.addColorStop(0, '#fff3c4');
+  gold.addColorStop(0.45, '#ffd166');
+  gold.addColorStop(0.82, '#f59e0b');
+  gold.addColorStop(1, '#d97706');
+  // Rounded arms: quadratic curves through the inner valleys.
+  ctx.fillStyle = gold;
+  ctx.beginPath();
+  for (let i = 0; i < 5; i++) {
+    const tipA = (i / 5) * TAU - Math.PI / 2;
+    const valA = tipA + TAU / 10;
+    const nextA = tipA + TAU / 5;
+    const tipX = Math.cos(tipA) * r;
+    const tipY = Math.sin(tipA) * r;
+    if (i === 0) ctx.moveTo(tipX, tipY);
+    ctx.quadraticCurveTo(Math.cos(valA) * r * 0.52, Math.sin(valA) * r * 0.52,
+                         Math.cos(nextA) * r, Math.sin(nextA) * r);
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,248,220,0.9)';
+  ctx.lineWidth = Math.max(1.2, s * 0.022);
+  ctx.stroke();
+  // Spots marching down each arm + a bright heart.
+  for (let i = 0; i < 5; i++) {
+    const a = (i / 5) * TAU - Math.PI / 2;
+    for (const f of [0.42, 0.68]) {
+      fillCircle(ctx, Math.cos(a) * r * f, Math.sin(a) * r * f,
+                 r * (0.13 - f * 0.05), 'rgba(255,251,235,0.92)');
+    }
+  }
+  fillCircle(ctx, 0, 0, r * 0.20, '#fff7d6');
+  fillCircle(ctx, -r * 0.06, -r * 0.07, r * 0.09, '#ffffff');
+  ctx.restore();
+}
+
+// Cyan triple chevrons racing rightward, lighting up in sequence.
+function drawBoostChevronsIcon(ctx, cx, cy, s, t) {
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  // Speed streaks trailing behind.
+  for (let i = 0; i < 3; i++) {
+    const ly = cy + (i - 1) * s * 0.17;
+    const slide = ((t * 1.4 + i * 0.33) % 1);
+    ctx.strokeStyle = `rgba(103,232,249,${(0.55 * (1 - slide)).toFixed(3)})`;
+    ctx.lineWidth = Math.max(1.6, s * 0.035);
+    ctx.beginPath();
+    ctx.moveTo(cx - s * 0.34 + slide * s * 0.10, ly);
+    ctx.lineTo(cx - s * 0.20 + slide * s * 0.10, ly);
+    ctx.stroke();
+  }
+  for (let i = 0; i < 3; i++) {
+    const lit = 0.5 + 0.5 * Math.sin(t * 5.2 - i * 1.15);
+    const x = cx + (i - 1) * s * 0.185;
+    const hgt = s * 0.21;
+    const wid = s * 0.13;
+    // Dark under-stroke for contrast, then the bright chevron.
+    for (const [style, width] of [['rgba(4,47,70,0.85)', s * 0.105],
+                                  [`rgba(34,211,238,${(0.55 + lit * 0.45).toFixed(3)})`, s * 0.072]]) {
+      ctx.strokeStyle = style;
+      ctx.lineWidth = Math.max(2.4, width);
+      ctx.beginPath();
+      ctx.moveTo(x - wid, cy - hgt);
+      ctx.lineTo(x + wid, cy);
+      ctx.lineTo(x - wid, cy + hgt);
+      ctx.stroke();
+    }
+    // White-hot core on the leading chevron.
+    if (i === 2) {
+      ctx.strokeStyle = `rgba(236,254,255,${(0.45 + lit * 0.5).toFixed(3)})`;
+      ctx.lineWidth = Math.max(1.4, s * 0.028);
+      ctx.beginPath();
+      ctx.moveTo(x - wid, cy - hgt);
+      ctx.lineTo(x + wid, cy);
+      ctx.lineTo(x - wid, cy + hgt);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+// Purple sonar: rings expanding from a bright shell-dot at the centre.
+function drawSonarRingsIcon(ctx, cx, cy, s, t) {
+  ctx.save();
+  ctx.lineCap = 'round';
+  for (let i = 0; i < 3; i++) {
+    const wave = ((t * 0.62 + i / 3) % 1 + 1) % 1;
+    const r = s * (0.07 + wave * 0.27);
+    ctx.strokeStyle = `rgba(192,132,252,${(0.95 * (1 - wave * 0.75)).toFixed(3)})`;
+    ctx.lineWidth = Math.max(1.8, s * 0.045 * (1 - wave * 0.4));
+    circle(ctx, cx, cy, r);
+    ctx.stroke();
+    ctx.strokeStyle = `rgba(243,232,255,${(0.7 * (1 - wave)).toFixed(3)})`;
+    ctx.lineWidth = Math.max(1, s * 0.016);
+    circle(ctx, cx, cy, r - s * 0.028);
+    ctx.stroke();
+  }
+  // Centre shell-dot: violet gem with a white spark.
+  const gem = ctx.createRadialGradient(cx - s * 0.025, cy - s * 0.03, 1, cx, cy, s * 0.085);
+  gem.addColorStop(0, '#faf5ff');
+  gem.addColorStop(0.45, '#c084fc');
+  gem.addColorStop(1, '#7e22ce');
+  ctx.fillStyle = gem;
+  circle(ctx, cx, cy, s * 0.080);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+  ctx.lineWidth = Math.max(1, s * 0.016);
+  ctx.stroke();
+  fillCircle(ctx, cx - s * 0.028, cy - s * 0.032, s * 0.024, '#ffffff');
+  ctx.restore();
+}
+
+// Pink heart coral: a beating heart sprouting little coral branches.
+function drawHeartCoralIcon(ctx, cx, cy, s, t) {
+  const beat = 1 + Math.max(0, Math.sin(t * 3.4 + cx * 0.05)) ** 3 * 0.07;
+  const r = s * 0.27 * beat;
+  ctx.save();
+  ctx.translate(cx, cy - s * 0.02);
+  // Coral branches cradling the heart from below.
+  ctx.strokeStyle = '#fb7185';
+  ctx.lineCap = 'round';
+  for (const side of [-1, 1]) {
+    ctx.lineWidth = Math.max(2, s * 0.042);
+    ctx.beginPath();
+    ctx.moveTo(side * r * 0.35, r * 0.95);
+    ctx.quadraticCurveTo(side * r * 1.05, r * 0.75, side * r * 1.15, r * 0.15);
+    ctx.stroke();
+    ctx.lineWidth = Math.max(1.6, s * 0.030);
+    ctx.beginPath();
+    ctx.moveTo(side * r * 0.85, r * 0.62);
+    ctx.quadraticCurveTo(side * r * 1.25, r * 0.55, side * r * 1.32, r * 0.28);
+    ctx.stroke();
+    fillCircle(ctx, side * r * 1.15, r * 0.12, s * 0.034, '#fecdd3');
+    fillCircle(ctx, side * r * 1.32, r * 0.25, s * 0.027, '#fff1f2');
+  }
+  // The heart itself.
+  const heart = ctx.createRadialGradient(-r * 0.35, -r * 0.45, r * 0.12, 0, 0, r * 1.25);
+  heart.addColorStop(0, '#ffe4ec');
+  heart.addColorStop(0.38, '#f9a8c9');
+  heart.addColorStop(0.75, '#ec4899');
+  heart.addColorStop(1, '#be185d');
+  ctx.fillStyle = heart;
+  ctx.beginPath();
+  ctx.moveTo(0, r * 0.95);
+  ctx.bezierCurveTo(-r * 1.25, r * 0.18, -r * 0.95, -r * 0.95, -r * 0.42, -r * 0.95);
+  ctx.bezierCurveTo(-r * 0.12, -r * 0.95, 0, -r * 0.68, 0, -r * 0.48);
+  ctx.bezierCurveTo(0, -r * 0.68, r * 0.12, -r * 0.95, r * 0.42, -r * 0.95);
+  ctx.bezierCurveTo(r * 0.95, -r * 0.95, r * 1.25, r * 0.18, 0, r * 0.95);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,240,246,0.9)';
+  ctx.lineWidth = Math.max(1.2, s * 0.022);
+  ctx.stroke();
+  // Glossy highlight on the left lobe.
+  ctx.save();
+  ctx.translate(-r * 0.42, -r * 0.52);
+  ctx.rotate(-0.55);
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ctx.beginPath();
+  ctx.ellipse(0, 0, r * 0.30, r * 0.15, 0, 0, TAU);
+  ctx.fill();
+  ctx.restore();
+  ctx.restore();
+}
+
+// Amber hourglass pearl: golden caps, glass bulbs, falling sand stream.
+function drawHourglassIcon(ctx, cx, cy, s, t) {
+  const w = s * 0.21;   // half-width of the glass
+  const h = s * 0.30;   // half-height of the glass
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(Math.sin(t * 1.8 + cx * 0.05) * 0.06);
+  // Glass bulbs (two triangles joined at a pinched waist).
+  const glass = ctx.createLinearGradient(-w, 0, w, 0);
+  glass.addColorStop(0, 'rgba(254,243,199,0.30)');
+  glass.addColorStop(0.5, 'rgba(255,255,255,0.55)');
+  glass.addColorStop(1, 'rgba(254,243,199,0.30)');
+  ctx.fillStyle = glass;
+  ctx.beginPath();
+  ctx.moveTo(-w, -h);
+  ctx.quadraticCurveTo(-w * 0.55, -h * 0.28, 0, 0);
+  ctx.quadraticCurveTo(w * 0.55, -h * 0.28, w, -h);
+  ctx.closePath();
+  ctx.moveTo(-w, h);
+  ctx.quadraticCurveTo(-w * 0.55, h * 0.28, 0, 0);
+  ctx.quadraticCurveTo(w * 0.55, h * 0.28, w, h);
+  ctx.closePath();
+  ctx.fill();
+  // Sand: draining cone on top, growing pile below, thin falling stream.
+  const drain = 0.5 + 0.5 * Math.sin(t * 0.9 + cx * 0.05);
+  ctx.fillStyle = '#f59e0b';
+  ctx.beginPath();
+  ctx.moveTo(-w * 0.82, -h * 0.94);
+  ctx.lineTo(w * 0.82, -h * 0.94);
+  ctx.lineTo(0, -h * (0.12 + drain * 0.30));
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = '#fbbf24';
+  ctx.beginPath();
+  ctx.moveTo(-w * 0.78, h * 0.94);
+  ctx.quadraticCurveTo(0, h * (0.94 - (0.35 + (1 - drain) * 0.35)), w * 0.78, h * 0.94);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(251,191,36,0.95)';
+  ctx.lineWidth = Math.max(1.4, s * 0.024);
+  ctx.lineCap = 'round';
+  ctx.setLineDash([s * 0.035, s * 0.045]);
+  ctx.lineDashOffset = -t * s * 0.35;
+  ctx.beginPath();
+  ctx.moveTo(0, -h * 0.10);
+  ctx.lineTo(0, h * 0.62);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.lineDashOffset = 0;
+  // Glass outline + golden caps and side pillars.
+  ctx.strokeStyle = 'rgba(255,251,235,0.95)';
+  ctx.lineWidth = Math.max(1.4, s * 0.026);
+  ctx.beginPath();
+  ctx.moveTo(-w, -h);
+  ctx.quadraticCurveTo(-w * 0.55, -h * 0.28, 0, 0);
+  ctx.quadraticCurveTo(w * 0.55, -h * 0.28, w, -h);
+  ctx.moveTo(-w, h);
+  ctx.quadraticCurveTo(-w * 0.55, h * 0.28, 0, 0);
+  ctx.quadraticCurveTo(w * 0.55, h * 0.28, w, h);
+  ctx.stroke();
+  const cap = ctx.createLinearGradient(0, -h - s * 0.07, 0, h + s * 0.07);
+  cap.addColorStop(0, '#fff3c4');
+  cap.addColorStop(0.5, '#f5b93f');
+  cap.addColorStop(1, '#b45309');
+  ctx.fillStyle = cap;
+  roundedRectPath(ctx, -w * 1.28, -h - s * 0.075, w * 2.56, s * 0.085, s * 0.035);
+  ctx.fill();
+  roundedRectPath(ctx, -w * 1.28, h - s * 0.01, w * 2.56, s * 0.085, s * 0.035);
+  ctx.fill();
+  for (const side of [-1, 1]) {
+    roundedRectPath(ctx, side * w * 1.16 - s * 0.026, -h, s * 0.052, h * 2, s * 0.024);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+// --- Penalty icons ----------------------------------------------------------
+
+// Dark spiky urchin with red-tipped spines and angry red eyes.
+function drawUrchinIcon(ctx, cx, cy, s, t) {
+  const bodyR = s * 0.205;
+  ctx.save();
+  ctx.translate(cx, cy);
+  // Spines first, breathing in and out, each tipped with a red bead.
+  ctx.lineCap = 'round';
+  const spines = 16;
+  for (let i = 0; i < spines; i++) {
+    const a = (i / spines) * TAU + Math.sin(t * 2.2 + cx * 0.05) * 0.05;
+    const len = s * (0.30 + 0.045 * Math.sin(t * 3.1 + i * 1.7));
+    const x1 = Math.cos(a) * bodyR * 0.72;
+    const y1 = Math.sin(a) * bodyR * 0.72;
+    const x2 = Math.cos(a) * len;
+    const y2 = Math.sin(a) * len;
+    ctx.strokeStyle = '#1e1033';
+    ctx.lineWidth = Math.max(2.4, s * 0.052);
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+    ctx.strokeStyle = '#4c1d95';
+    ctx.lineWidth = Math.max(1.4, s * 0.026);
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+    fillCircle(ctx, x2, y2, s * 0.030, '#ef4444');
+    fillCircle(ctx, x2 - s * 0.009, y2 - s * 0.009, s * 0.011, '#fecaca');
+  }
+  // Body: near-black violet sphere.
+  const body = ctx.createRadialGradient(
+    -bodyR * 0.35, -bodyR * 0.4, bodyR * 0.1, 0, 0, bodyR * 1.1);
+  body.addColorStop(0, '#5b21b6');
+  body.addColorStop(0.55, '#2e1065');
+  body.addColorStop(1, '#12041f');
+  ctx.fillStyle = body;
+  circle(ctx, 0, 0, bodyR);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(196,181,253,0.55)';
+  ctx.lineWidth = Math.max(1.2, s * 0.02);
+  ctx.stroke();
+  // Angry red eyes + jagged mouth: unmistakably hostile.
+  for (const side of [-1, 1]) {
+    const ex = side * bodyR * 0.38;
+    const ey = -bodyR * 0.18;
+    glowHalo(ctx, ex, ey, bodyR * 0.42, '#ef4444', 0.65);
+    fillCircle(ctx, ex, ey, bodyR * 0.17, '#fca5a5');
+    fillCircle(ctx, ex, ey, bodyR * 0.10, '#dc2626');
+    ctx.strokeStyle = '#0b0214';
+    ctx.lineWidth = Math.max(1.8, s * 0.04);
+    ctx.beginPath();
+    ctx.moveTo(ex - side * bodyR * 0.30, ey - bodyR * 0.42);
+    ctx.lineTo(ex + side * bodyR * 0.24, ey - bodyR * 0.20);
+    ctx.stroke();
+  }
+  ctx.strokeStyle = '#fca5a5';
+  ctx.lineWidth = Math.max(1.6, s * 0.032);
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  ctx.moveTo(-bodyR * 0.42, bodyR * 0.42);
+  ctx.lineTo(-bodyR * 0.21, bodyR * 0.24);
+  ctx.lineTo(0, bodyR * 0.42);
+  ctx.lineTo(bodyR * 0.21, bodyR * 0.24);
+  ctx.lineTo(bodyR * 0.42, bodyR * 0.42);
+  ctx.stroke();
+  ctx.restore();
+}
+
+// Violet whirlpool: a two-armed spiral spinning into a dark heart.
+function drawWhirlpoolIcon(ctx, cx, cy, s, t) {
+  ctx.save();
+  ctx.lineCap = 'round';
+  // Outer foam arcs sweeping around the funnel.
+  for (let i = 0; i < 3; i++) {
+    const start = t * 2.4 + i * (TAU / 3);
+    ctx.strokeStyle = `rgba(167,139,250,${0.85 - i * 0.18})`;
+    ctx.lineWidth = Math.max(2, s * 0.045);
+    ctx.beginPath();
+    ctx.arc(cx, cy, s * 0.335, start, start + Math.PI * 0.72);
+    ctx.stroke();
+  }
+  // Two spiral arms, drawn in segments so the stroke tapers to the centre.
+  for (let arm = 0; arm < 2; arm++) {
+    const steps = 26;
+    for (let i = 0; i < steps; i++) {
+      const f0 = i / steps;
+      const f1 = (i + 1) / steps;
+      const a0 = arm * Math.PI + f0 * Math.PI * 3.4 - t * 3.0;
+      const a1 = arm * Math.PI + f1 * Math.PI * 3.4 - t * 3.0;
+      const r0 = s * (0.045 + f0 * 0.27);
+      const r1 = s * (0.045 + f1 * 0.27);
+      ctx.strokeStyle = arm === 0
+        ? `rgba(196,181,253,${(0.35 + f0 * 0.65).toFixed(3)})`
+        : `rgba(139,92,246,${(0.35 + f0 * 0.65).toFixed(3)})`;
+      ctx.lineWidth = Math.max(1.2, s * (0.018 + f0 * 0.052));
+      ctx.beginPath();
+      ctx.moveTo(cx + Math.cos(a0) * r0, cy + Math.sin(a0) * r0);
+      ctx.lineTo(cx + Math.cos(a1) * r1, cy + Math.sin(a1) * r1);
+      ctx.stroke();
+    }
+  }
+  // Dark sucking heart + foam flecks caught in the spin.
+  const heart = ctx.createRadialGradient(cx, cy, 1, cx, cy, s * 0.10);
+  heart.addColorStop(0, '#0b0218');
+  heart.addColorStop(0.75, '#2e1065');
+  heart.addColorStop(1, 'rgba(76,29,149,0)');
+  ctx.fillStyle = heart;
+  circle(ctx, cx, cy, s * 0.10);
+  ctx.fill();
+  for (let i = 0; i < 5; i++) {
+    const a = t * 3.0 + i * 1.9;
+    const r = s * (0.16 + (i % 3) * 0.075);
+    fillCircle(ctx, cx + Math.cos(a) * r, cy + Math.sin(a) * r,
+               s * 0.022, 'rgba(237,233,255,0.9)');
+  }
+  ctx.restore();
+}
+
+// Green kelp snare: wavy strands rising from a tangled loop, ready to grab.
+function drawKelpSnareIcon(ctx, cx, cy, s, t) {
+  ctx.save();
+  ctx.lineCap = 'round';
+  const baseY = cy + s * 0.30;
+  const greens = ['#16a34a', '#22c55e', '#4ade80', '#15803d'];
+  for (let i = 0; i < 4; i++) {
+    const fx = (i - 1.5) / 1.5;                    // -1..1 across the tile
+    const bx = cx + fx * s * 0.20;
+    const len = s * (0.52 + (1 - Math.abs(fx)) * 0.14);
+    const sway = Math.sin(t * 2.4 + i * 1.4 + cx * 0.05) * s * 0.075;
+    // Dark under-stroke, then the bright blade.
+    for (const [style, width] of [['rgba(5,46,22,0.9)', s * 0.085],
+                                  [greens[i], s * 0.056]]) {
+      ctx.strokeStyle = style;
+      ctx.lineWidth = Math.max(2.4, width);
+      ctx.beginPath();
+      ctx.moveTo(bx, baseY);
+      ctx.bezierCurveTo(bx - sway, baseY - len * 0.38,
+                        bx + sway, baseY - len * 0.72,
+                        bx + sway * 1.5, baseY - len);
+      ctx.stroke();
+    }
+    // Leaf blades alternating up the strand.
+    for (let j = 1; j <= 3; j++) {
+      const f = j / 3.6;
+      const lx = bx + sway * f * 1.2;
+      const ly = baseY - len * f;
+      const dir = (i + j) % 2 === 0 ? 1 : -1;
+      ctx.save();
+      ctx.translate(lx, ly);
+      ctx.rotate(dir * (0.7 + Math.sin(t * 2.4 + i + j) * 0.12));
+      ctx.fillStyle = j % 2 === 0 ? '#86efac' : '#4ade80';
+      ctx.beginPath();
+      ctx.ellipse(dir * s * 0.055, 0, s * 0.062, s * 0.026, 0, 0, TAU);
+      ctx.fill();
+      ctx.restore();
+    }
+    fillCircle(ctx, bx + sway * 1.5, baseY - len, s * 0.026, '#bbf7d0');
+  }
+  // The snare loop itself, cinched around the strand bases.
+  ctx.strokeStyle = '#14532d';
+  ctx.lineWidth = Math.max(2.6, s * 0.06);
+  ctx.beginPath();
+  ctx.ellipse(cx, baseY + s * 0.015, s * 0.27, s * 0.085, 0, 0, TAU);
+  ctx.stroke();
+  ctx.strokeStyle = '#22c55e';
+  ctx.lineWidth = Math.max(1.8, s * 0.036);
+  ctx.setLineDash([s * 0.07, s * 0.05]);
+  ctx.lineDashOffset = t * s * 0.12;
+  ctx.beginPath();
+  ctx.ellipse(cx, baseY + s * 0.015, s * 0.27, s * 0.085, 0, 0, TAU);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.lineDashOffset = 0;
+  ctx.restore();
+}
+
+// Black-purple ink cloud: a billowing blob with wisps and peeking eyes.
+function drawInkCloudIcon(ctx, cx, cy, s, t) {
+  const breathe = 1 + Math.sin(t * 2.0 + cx * 0.05) * 0.045;
+  ctx.save();
+  ctx.translate(cx, cy - s * 0.03);
+  ctx.scale(breathe, breathe);
+  // Billowing lobes, darkest at the core, violet at the rim.
+  const lobes = [
+    [0, 0, 0.24], [-0.20, 0.06, 0.17], [0.20, 0.06, 0.17],
+    [-0.11, -0.15, 0.16], [0.12, -0.14, 0.15], [0, 0.13, 0.18],
+  ];
+  for (const [fx, fy, fr] of lobes) {
+    const g = ctx.createRadialGradient(
+      fx * s - fr * s * 0.3, fy * s - fr * s * 0.35, fr * s * 0.1,
+      fx * s, fy * s, fr * s);
+    g.addColorStop(0, '#3b1470');
+    g.addColorStop(0.6, '#1c0738');
+    g.addColorStop(1, '#0a0218');
+    ctx.fillStyle = g;
+    circle(ctx, fx * s, fy * s, fr * s);
+    ctx.fill();
+  }
+  // Violet rim-light arcs so the blob separates from the dark disc.
+  ctx.strokeStyle = 'rgba(167,139,250,0.8)';
+  ctx.lineWidth = Math.max(1.6, s * 0.032);
+  ctx.lineCap = 'round';
+  for (const [fx, fy, fr, a0] of [[-0.11, -0.15, 0.16, Math.PI * 0.95],
+                                  [0.12, -0.14, 0.15, Math.PI * 1.25],
+                                  [-0.20, 0.06, 0.17, Math.PI * 0.75]]) {
+    ctx.beginPath();
+    ctx.arc(fx * s, fy * s, fr * s, a0, a0 + Math.PI * 0.62);
+    ctx.stroke();
+  }
+  // Ink wisps dripping and curling below the cloud.
+  for (let i = 0; i < 4; i++) {
+    const fx = (i - 1.5) * 0.13;
+    const sway = Math.sin(t * 2.6 + i * 1.6) * s * 0.035;
+    ctx.strokeStyle = 'rgba(46,16,101,0.92)';
+    ctx.lineWidth = Math.max(2.2, s * 0.05);
+    ctx.beginPath();
+    ctx.moveTo(fx * s, s * 0.20);
+    ctx.quadraticCurveTo(fx * s + sway, s * 0.30, fx * s - sway, s * 0.38);
+    ctx.stroke();
+    fillCircle(ctx, fx * s - sway, s * 0.40, s * 0.026, '#2e1065');
+  }
+  // Two pale eyes peeking out of the murk — something lives in there.
+  for (const side of [-1, 1]) {
+    const ex = side * s * 0.105;
+    const ey = -s * 0.02 + Math.sin(t * 2.0 + side) * s * 0.008;
+    glowHalo(ctx, ex, ey, s * 0.075, '#c4b5fd', 0.7);
+    fillCircle(ctx, ex, ey, s * 0.040, '#ede9fe');
+    fillCircle(ctx, ex + side * s * 0.010, ey + s * 0.008, s * 0.020, '#1c0738');
+    fillCircle(ctx, ex - s * 0.012, ey - s * 0.014, s * 0.009, '#ffffff');
+  }
+  ctx.restore();
+}
+
+// --- Public entry points ----------------------------------------------------
+
+// Reward tile: warm/cyan glow, solid ring, sparkles, bobbing icon.
+// kind: 'star' | 'boost' | 'sonar' | 'heart' | 'time'
+export function drawRewardTile(ctx, cx, cy, s, t, kind) {
+  const themes = {
+    star:  { glow: '#ffd166', ring: '#f5b93f' },
+    boost: { glow: '#22d3ee', ring: '#38e1ff' },
+    sonar: { glow: '#a855f7', ring: '#c084fc' },
+    heart: { glow: '#f472b6', ring: '#fb8fc0' },
+    time:  { glow: '#fbbf24', ring: '#f59e0b' },
+  };
+  const theme = themes[kind] || themes.star;
+  const bob = Math.sin(t * 2.4 + cx * 0.05 + cy * 0.03) * s * 0.028;
+  ctx.save();
+  drawRoadTileBase(ctx, cx, cy, s, t, theme.glow, theme.ring, false);
+  const iy = cy + bob;
+  if (kind === 'boost') drawBoostChevronsIcon(ctx, cx, iy, s, t);
+  else if (kind === 'sonar') drawSonarRingsIcon(ctx, cx, iy, s, t);
+  else if (kind === 'heart') drawHeartCoralIcon(ctx, cx, iy, s, t);
+  else if (kind === 'time') drawHourglassIcon(ctx, cx, iy, s, t);
+  else drawStarfishIcon(ctx, cx, iy, s, t);
+  sparkle(ctx, cx + s * 0.34, cy - s * 0.36, s * 0.10, t, cx * 0.1, '#ffffff');
+  sparkle(ctx, cx - s * 0.36, cy + s * 0.30, s * 0.075, t, cx * 0.1 + 2.6, rgba(theme.glow, 1));
+  ctx.restore();
+}
+
+// Penalty tile: dark disc, rotating dashed warning ring, menacing icon.
+// kind: 'urchin' | 'whirlpool' | 'kelp' | 'ink'
+export function drawPenaltyTile(ctx, cx, cy, s, t, kind) {
+  const themes = {
+    urchin:    { glow: '#ef4444', ring: '#f87171' },
+    whirlpool: { glow: '#8b5cf6', ring: '#a78bfa' },
+    kelp:      { glow: '#f97316', ring: '#fb923c' },
+    ink:       { glow: '#7c3aed', ring: '#c084fc' },
+  };
+  const theme = themes[kind] || themes.urchin;
+  const bob = Math.sin(t * 2.1 + cx * 0.05 + cy * 0.03) * s * 0.020;
+  ctx.save();
+  drawRoadTileBase(ctx, cx, cy, s, t, theme.glow, theme.ring, true);
+  const iy = cy + bob;
+  if (kind === 'whirlpool') drawWhirlpoolIcon(ctx, cx, iy, s, t);
+  else if (kind === 'kelp') drawKelpSnareIcon(ctx, cx, iy, s, t);
+  else if (kind === 'ink') drawInkCloudIcon(ctx, cx, iy, s, t);
+  else drawUrchinIcon(ctx, cx, iy, s, t);
+  ctx.restore();
+}

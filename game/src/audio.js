@@ -414,6 +414,110 @@ export class TideAudio {
     });
   }
 
+  // -- road rewards & penalties -----------------------------------------------
+  // Corridor tiles: bonuses sing, traps thud, so the risk-vs-reward choice
+  // is audible before the HUD chip is even read. Each timbre is kept clear
+  // of the pearl, key, sting, and bump sounds above.
+
+  // Bonus tile collected (starfish, sonar, heart, hourglass): a warm
+  // four-note major arpeggio (G4 B4 D5 G5) — lower and rounder than the
+  // pearl's glassy sparkle, so a road bonus never sounds like a pearl.
+  reward() {
+    if (!this.ready()) return;
+    const now = this.ctx.currentTime;
+    [67, 71, 74, 79].forEach((midi, i) => {
+      const at = now + i * 0.055;
+      const isFinal = i === 3;
+      this.tone({
+        freq: midiToFreq(midi), type: 'triangle', at,
+        duration: isFinal ? 0.75 : 0.45, volume: 0.085,
+        attack: 0.005, release: isFinal ? 0.65 : 0.38,
+      });
+      this.tone({ // soft octave glow, quieter than the pearl's shimmer
+        freq: midiToFreq(midi) * 2, type: 'sine', at,
+        duration: 0.3, volume: 0.018, attack: 0.005, release: 0.26,
+      });
+    });
+  }
+
+  // Tailwind Current: the water itself shoves you forward — a bandpass
+  // noise whoosh sweeping upward, a sine glissando riding it (C4 -> G5)
+  // with a faint octave harmonic, and three rising bubbles trailing.
+  boost() {
+    if (!this.ready()) return;
+    const now = this.ctx.currentTime;
+    this.noise({
+      at: now, duration: 0.55, volume: 0.065,
+      filterType: 'bandpass', filterFreq: 420, filterFreqEnd: 2300, q: 1.1,
+    });
+    this.tone({
+      freq: midiToFreq(60), freqEnd: midiToFreq(79), type: 'sine', at: now,
+      duration: 0.5, volume: 0.07, attack: 0.09, release: 0.32,
+    });
+    this.tone({ // octave harmonic keeps the glide bright but watery
+      freq: midiToFreq(72), freqEnd: midiToFreq(91), type: 'sine', at: now,
+      duration: 0.5, volume: 0.02, attack: 0.09, release: 0.32,
+    });
+    for (let i = 0; i < 3; i++) {
+      const base = 620 + i * 210;
+      this.tone({
+        freq: base, freqEnd: base * 1.45, type: 'sine',
+        at: now + 0.18 + i * 0.09, duration: 0.13, volume: 0.028,
+        attack: 0.01, release: 0.1,
+      });
+    }
+  }
+
+  // Whirlpool warp: a diminished spiral of descending bubble blips, each
+  // bending down as it circles (alternating detune makes it wobble),
+  // over a low sine drain (A3 -> A1) and a noise sweep falling with it.
+  // You hear yourself being pulled backwards toward the start.
+  warp() {
+    if (!this.ready()) return;
+    const now = this.ctx.currentTime;
+    [880, 740, 622, 523, 440, 370, 311].forEach((freq, i) => {
+      this.tone({
+        freq, freqEnd: freq * 0.78, type: 'sine', at: now + i * 0.065,
+        detune: i % 2 === 0 ? -16 : 16,
+        duration: 0.16, volume: 0.07 - i * 0.006,
+        attack: 0.008, release: 0.12,
+      });
+    });
+    this.tone({
+      freq: 220, freqEnd: 55, type: 'sine', at: now,
+      duration: 0.62, volume: 0.08, attack: 0.03, release: 0.45,
+    });
+    this.noise({
+      at: now, duration: 0.6, volume: 0.04,
+      filterType: 'bandpass', filterFreq: 1700, filterFreqEnd: 320, q: 2,
+    });
+  }
+
+  // Trap tile (urchin, kelp, ink): a low, dull, dissonant thud — two
+  // triangle tones a semitone apart (G2 + Ab2) sagging downward through
+  // a closing lowpass, plus a muffled noise knock. Shorter and heavier
+  // than the jellyfish sting; unmistakably "that cost you".
+  penalty() {
+    if (!this.ready()) return;
+    const now = this.ctx.currentTime;
+    const trapFilter = this.ctx.createBiquadFilter();
+    trapFilter.type = 'lowpass';
+    trapFilter.frequency.setValueAtTime(520, now);
+    trapFilter.frequency.exponentialRampToValueAtTime(170, now + 0.3);
+    trapFilter.connect(this.sfxGain);
+    for (const midi of [43, 44]) { // G2 + Ab2: the semitone is the trap
+      this.tone({
+        freq: midiToFreq(midi), freqEnd: midiToFreq(midi - 5),
+        type: 'triangle', at: now, duration: 0.34, volume: 0.09,
+        attack: 0.005, release: 0.28, destination: trapFilter,
+      });
+    }
+    this.noise({
+      at: now, duration: 0.16, volume: 0.07,
+      filterType: 'lowpass', filterFreq: 280, filterFreqEnd: 100,
+    });
+  }
+
   // -- synthesis primitives ---------------------------------------------------
 
   // One oscillator voice with an attack/decay envelope and optional pitch
