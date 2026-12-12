@@ -6,7 +6,10 @@
 //   - Coordinates are canvas pixels. `s` is the maze cell size in pixels.
 //   - `t` is elapsed time in SECONDS (float). All bobbing / pulsing /
 //     drifting animation is derived from it, so a fixed t gives a
-//     deterministic frame (handy for screenshots).
+//     deterministic frame (handy for screenshots). One exception:
+//     drawFloorTile has no `t` in its (frozen) signature, so its caustics
+//     drift on a slow internal clock instead; every other tile detail is
+//     seeded and stable.
 //   - `seedN` is any stable number per cell / creature; it only drives
 //     deterministic decoration (speckles, coral, hue jitter), never layout.
 //   - Every function saves/restores ctx state and leaves shadowBlur,
@@ -72,9 +75,17 @@ function hash01(seed, salt) {
   return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
 }
 
+// Parsed-colour cache: palettes are tiny and fixed, so after the first
+// frame rgba()/mix() never re-parse a hex string in the hot loops.
+const RGB_CACHE = new Map();
 function hexToRgb(hex) {
-  const n = parseInt(hex.slice(1), 16);
-  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  let rgb = RGB_CACHE.get(hex);
+  if (!rgb) {
+    const n = parseInt(hex.slice(1), 16);
+    rgb = [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    if (RGB_CACHE.size < 256) RGB_CACHE.set(hex, rgb);
+  }
+  return rgb;
 }
 
 // '#rrggbb' + alpha -> 'rgba(r,g,b,a)'
@@ -87,8 +98,10 @@ function rgba(hex, a) {
 function mix(a, b, k) {
   const ca = hexToRgb(a);
   const cb = hexToRgb(b);
-  const c = ca.map((v, i) => Math.round(v + (cb[i] - v) * k));
-  return `rgb(${c[0]},${c[1]},${c[2]})`;
+  const r = Math.round(ca[0] + (cb[0] - ca[0]) * k);
+  const g = Math.round(ca[1] + (cb[1] - ca[1]) * k);
+  const bl = Math.round(ca[2] + (cb[2] - ca[2]) * k);
+  return `rgb(${r},${g},${bl})`;
 }
 
 function circle(ctx, cx, cy, r) {
@@ -111,6 +124,63 @@ function glowHalo(ctx, cx, cy, r, hex, alpha) {
   ctx.fillStyle = g;
   circle(ctx, cx, cy, r);
   ctx.fill();
+}
+
+// Layered halo: a wide faint wash plus a tighter bright core. Reads as
+// real volumetric glow in a still screenshot, still just two gradients.
+function layeredGlow(ctx, cx, cy, r, hex, alpha) {
+  glowHalo(ctx, cx, cy, r, hex, alpha * 0.55);
+  glowHalo(ctx, cx, cy, r * 0.55, hex, alpha);
+}
+
+// Per-cell seed enriched with the cell's own coordinates. game.js passes
+// seedN = (x*31 + y*17) % 13 — only 13 distinct values, which made the
+// floor repeat visibly. Folding the tile position in gives every tile its
+// own stable decoration while staying deterministic across frames.
+function cellSeed(x, y, s, seedN) {
+  const cell = Math.max(s, 1);
+  return seedN * 131 + Math.round(x / cell) * 17 + Math.round(y / cell) * 29;
+}
+
+// Slow clock for floor caustics (drawFloorTile's signature carries no t).
+function floorClockSeconds() {
+  return (typeof performance !== 'undefined' && performance.now)
+    ? performance.now() / 1000 : 0;
+}
+
+// ---------------------------------------------------------------------------
+// Sprite caches — the technical-art performance backbone of v3.
+// Floor tiles, wall segments and the background's static layer never
+// change between frames (only caustics, rays and creatures animate), so
+// each is painted once into an offscreen canvas and blitted afterwards.
+// That keeps the rich layered shading at roughly v2's per-frame cost,
+// even under software rasterisation. Caches are keyed by geometry +
+// palette colours, bounded, and simply bypassed where `document` is
+// unavailable (headless tests), falling back to direct painting.
+// ---------------------------------------------------------------------------
+
+const TILE_SPRITES = new Map();
+const WALL_SPRITES = new Map();
+let BG_SPRITE = null; // { key, canvas } — one background at a time
+
+function paletteKey(pal) {
+  return pal.deep + pal.water + pal.floor + pal.floorAlt
+       + pal.wall + pal.wallGlow + pal.accent + pal.sand;
+}
+
+function cachedSprite(cache, key, w, h, paint) {
+  let sprite = cache.get(key);
+  if (sprite) return sprite;
+  if (typeof document === 'undefined' || !document.createElement) return null;
+  sprite = document.createElement('canvas');
+  sprite.width = Math.max(1, Math.ceil(w));
+  sprite.height = Math.max(1, Math.ceil(h));
+  const g = sprite.getContext('2d');
+  if (!g) return null;
+  paint(g);
+  if (cache.size > 1100) cache.clear(); // level/resize churn guard
+  cache.set(key, sprite);
+  return sprite;
 }
 
 // Four-point sparkle star, twinkling with phase.
@@ -151,88 +221,243 @@ function roundedRectPath(ctx, x, y, w, h, r) {
 // Background — deep water, god-rays, plankton, kelp silhouettes, vignette
 // ---------------------------------------------------------------------------
 
+// Far reef ridge silhouette: a bumpy crest line with coral knobs, filled
+// down to the bottom edge. Two of these at different depths give the
+// background real parallax layers instead of a flat gradient.
+function drawReefRidge(ctx, w, h, baseY, amp, style, salt) {
+  ctx.fillStyle = style;
+  ctx.beginPath();
+  ctx.moveTo(-8, h + 8);
+  const steps = 14;
+  for (let i = 0; i <= steps; i++) {
+    const px = (i / steps) * (w + 16) - 8;
+    const py = baseY - hash01(i, salt) * amp - Math.sin(i * 1.7 + salt) * amp * 0.22;
+    if (i === 0) {
+      ctx.lineTo(px, py);
+    } else {
+      const prevX = ((i - 1) / steps) * (w + 16) - 8;
+      ctx.quadraticCurveTo(prevX + (px - prevX) * 0.5, py - amp * 0.20, px, py);
+    }
+  }
+  ctx.lineTo(w + 8, h + 8);
+  ctx.closePath();
+  ctx.fill();
+  for (let i = 0; i < 22; i++) {
+    const px = hash01(i, salt + 1) * w;
+    const py = baseY - hash01(i, salt + 2) * amp * 0.92;
+    fillCircle(ctx, px, py, 3 + hash01(i, salt + 3) * 9, style);
+  }
+}
+
+// A ghost jelly drifting in the far water — pure atmosphere depth cue.
+function drawDistantJelly(ctx, cx, cy, r, t, phase, hex) {
+  const y = cy + Math.sin(t * 0.7 + phase) * r * 0.16;
+  ctx.save();
+  ctx.globalAlpha = 0.20;
+  glowHalo(ctx, cx, y, r * 2.1, hex, 0.35);
+  ctx.fillStyle = rgba(hex, 0.55);
+  ctx.beginPath();
+  ctx.arc(cx, y, r, Math.PI, 0);
+  ctx.quadraticCurveTo(cx + r * 0.5, y + r * 0.34, cx, y + r * 0.16);
+  ctx.quadraticCurveTo(cx - r * 0.5, y + r * 0.34, cx - r, y);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = rgba(hex, 0.6);
+  ctx.lineWidth = Math.max(1, r * 0.09);
+  ctx.lineCap = 'round';
+  for (let i = -2; i <= 2; i++) {
+    const sx = cx + i * r * 0.36;
+    const sway = Math.sin(t * 1.6 + phase + i) * r * 0.16;
+    ctx.beginPath();
+    ctx.moveTo(sx, y + r * 0.14);
+    ctx.quadraticCurveTo(sx + sway, y + r * 0.8, sx - sway, y + r * 1.45);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+// A small school of fish silhouettes crossing the mid-water.
+function drawFishSchool(ctx, w, h, t, pal) {
+  ctx.save();
+  ctx.fillStyle = rgba(pal.deep, 0.40);
+  for (let i = 0; i < 9; i++) {
+    const speed = 0.013 + hash01(i, 31) * 0.006;
+    const fx = (((hash01(i, 32) + t * speed) % 1.24) + 1.24) % 1.24 - 0.12;
+    const px = fx * w;
+    const py = h * (0.15 + hash01(i, 33) * 0.30)
+             + Math.sin(t * 1.8 + i * 1.4) * 7 + (i % 3) * 13;
+    const r = 4.5 + hash01(i, 34) * 5.5;
+    const wag = Math.sin(t * 7 + i * 2.1) * r * 0.24;
+    ctx.beginPath();
+    ctx.ellipse(px, py, r * 1.45, r * 0.52, 0, 0, TAU);
+    ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(px - r * 1.25, py);
+    ctx.lineTo(px - r * 2.05, py - r * 0.72 + wag);
+    ctx.lineTo(px - r * 2.05, py + r * 0.72 + wag);
+    ctx.closePath();
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+// Static background layer: water column, jewel blooms, surface bloom,
+// reef ridges and vignette. Painted once per size/palette into the
+// BG_SPRITE cache; the animated layer (rays, life, plankton, kelp) is
+// drawn over it every frame.
+function paintBackgroundStatic(ctx, w, h, pal) {
+  // Water column: lit surface glow up top, abyss at the bottom.
+  const water = ctx.createLinearGradient(0, 0, 0, h);
+  water.addColorStop(0, mix(pal.water, '#bfefff', 0.30));
+  water.addColorStop(0.30, pal.water);
+  water.addColorStop(0.74, pal.deep);
+  water.addColorStop(1, mix(pal.deep, '#000000', 0.52));
+  ctx.fillStyle = water;
+  ctx.fillRect(0, 0, w, h);
+
+  // Jewel colour blooms in the depths so no corner is flat.
+  glowHalo(ctx, w * 0.08, h * 0.82, Math.max(w, h) * 0.34, pal.wall, 0.16);
+  glowHalo(ctx, w * 0.94, h * 0.66, Math.max(w, h) * 0.30, pal.accent, 0.13);
+  glowHalo(ctx, w * 0.82, h * 0.10, Math.max(w, h) * 0.28, pal.wallGlow, 0.13);
+
+  // Broad bloom where the light enters the water. (One modest radial:
+  // full-screen radial gradients are the priciest fill in software raster.)
+  glowHalo(ctx, w * 0.5, -h * 0.14, Math.max(w, h) * 0.62, '#9fe8ff', 0.34);
+
+  // Layered reef ridges along the bottom: pale far crest, dark near crest.
+  drawReefRidge(ctx, w, h, h * 0.965, h * 0.075, rgba(pal.water, 0.42), 41);
+  drawReefRidge(ctx, w, h, h * 1.005, h * 0.055, rgba(pal.deep, 0.72), 43);
+
+  // Vignette to pull the eye to the maze.
+  const vig = ctx.createRadialGradient(
+    w / 2, h / 2, Math.min(w, h) * 0.40,
+    w / 2, h / 2, Math.max(w, h) * 0.78);
+  vig.addColorStop(0, 'rgba(0,0,0,0)');
+  vig.addColorStop(0.72, 'rgba(0,4,12,0.16)');
+  vig.addColorStop(1, 'rgba(0,4,12,0.52)');
+  ctx.fillStyle = vig;
+  ctx.fillRect(0, 0, w, h);
+}
+
 export function drawBackground(ctx, w, h, t, palette) {
   const pal = palette || PALETTES[0];
   ctx.save();
 
-  // Water column: lit surface glow up top, abyss at the bottom.
-  const water = ctx.createLinearGradient(0, 0, 0, h);
-  water.addColorStop(0, mix(pal.water, '#bfefff', 0.22));
-  water.addColorStop(0.32, pal.water);
-  water.addColorStop(0.78, pal.deep);
-  water.addColorStop(1, mix(pal.deep, '#000000', 0.45));
-  ctx.fillStyle = water;
-  ctx.fillRect(0, 0, w, h);
+  // Static layer from cache (painted directly if no DOM canvas exists).
+  const bgKey = w + 'x' + h + '|' + paletteKey(pal);
+  if (!BG_SPRITE || BG_SPRITE.key !== bgKey) {
+    const canvas = (typeof document !== 'undefined' && document.createElement)
+      ? document.createElement('canvas') : null;
+    if (canvas) {
+      canvas.width = Math.max(1, Math.ceil(w));
+      canvas.height = Math.max(1, Math.ceil(h));
+      const g = canvas.getContext('2d');
+      if (g) paintBackgroundStatic(g, w, h, pal);
+      BG_SPRITE = g ? { key: bgKey, canvas } : null;
+    }
+  }
+  if (BG_SPRITE && BG_SPRITE.key === bgKey) ctx.drawImage(BG_SPRITE.canvas, 0, 0);
+  else paintBackgroundStatic(ctx, w, h, pal);
 
-  // Broad radial bloom where the light enters the water.
-  glowHalo(ctx, w * 0.5, -h * 0.18, Math.max(w, h) * 0.85, '#9fe8ff', 0.30);
-
-  // God-rays: translucent wedges swaying very slowly.
+  // God-rays: each shaft is a wide faint wedge plus a narrow bright core,
+  // swaying very slowly. Additive blending makes overlaps bloom.
   ctx.globalCompositeOperation = 'lighter';
-  for (let i = 0; i < 5; i++) {
-    const baseX = w * (0.12 + i * 0.19);
-    const sway = Math.sin(t * 0.22 + i * 1.7) * w * 0.018;
-    const topW = w * 0.028;
-    const botW = w * 0.085;
-    const ray = ctx.createLinearGradient(0, 0, 0, h * 0.92);
-    ray.addColorStop(0, 'rgba(190,240,255,0.16)');
-    ray.addColorStop(1, 'rgba(190,240,255,0)');
-    ctx.fillStyle = ray;
+  for (let i = 0; i < 6; i++) {
+    const baseX = w * (0.08 + i * 0.165);
+    const sway = Math.sin(t * 0.22 + i * 1.7) * w * 0.020;
+    for (let layer = 0; layer < 2; layer++) {
+      const topW = w * (layer === 0 ? 0.030 : 0.013);
+      const botW = w * (layer === 0 ? 0.088 : 0.038);
+      const alpha = layer === 0 ? 0.16 : 0.25;
+      const ray = ctx.createLinearGradient(0, 0, 0, h * 0.96);
+      ray.addColorStop(0, `rgba(190,240,255,${alpha})`);
+      ray.addColorStop(0.55, `rgba(160,225,255,${alpha * 0.45})`);
+      ray.addColorStop(1, 'rgba(160,225,255,0)');
+      ctx.fillStyle = ray;
+      ctx.beginPath();
+      ctx.moveTo(baseX - topW, -4);
+      ctx.lineTo(baseX + topW, -4);
+      ctx.lineTo(baseX + sway + botW, h * 0.96);
+      ctx.lineTo(baseX + sway - botW, h * 0.96);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+  // Surface caustic shimmer: wavy light lines just under the surface.
+  ctx.lineCap = 'round';
+  for (let k = 0; k < 4; k++) {
+    const baseY = h * (0.025 + k * 0.035);
+    ctx.strokeStyle = `rgba(205,248,255,${0.16 - k * 0.03})`;
+    ctx.lineWidth = 2.2 - k * 0.35;
     ctx.beginPath();
-    ctx.moveTo(baseX - topW, -4);
-    ctx.lineTo(baseX + topW, -4);
-    ctx.lineTo(baseX + sway + botW, h * 0.92);
-    ctx.lineTo(baseX + sway - botW, h * 0.92);
-    ctx.closePath();
-    ctx.fill();
+    for (let i = 0; i <= 16; i++) {
+      const px = (i / 16) * w;
+      const py = baseY + Math.sin(px * 0.018 + t * 1.1 + k * 1.9) * 5
+                       + Math.cos(px * 0.007 - t * 0.6 + k) * 4;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.stroke();
   }
   ctx.globalCompositeOperation = 'source-over';
 
-  // Drifting plankton motes (deterministic positions, slow parallax drift).
-  for (let i = 0; i < 90; i++) {
+  // Far life: ghost jellies and a fish school, behind everything.
+  drawDistantJelly(ctx, w * 0.13, h * 0.30, Math.min(w, h) * 0.045, t, 1.3, pal.wallGlow);
+  drawDistantJelly(ctx, w * 0.88, h * 0.22, Math.min(w, h) * 0.034, t, 4.1, pal.accent);
+  drawDistantJelly(ctx, w * 0.70, h * 0.48, Math.min(w, h) * 0.026, t, 2.6, pal.wallGlow);
+  drawFishSchool(ctx, w, h, t, pal);
+
+  // Drifting plankton motes + larger, slower marine snow.
+  for (let i = 0; i < 110; i++) {
     const px = hash01(i, 11) * w + Math.sin(t * 0.25 + i) * 6;
     const py = ((hash01(i, 12) - t * 0.006 * (0.4 + hash01(i, 13))) % 1 + 1) % 1 * h;
     const r = 0.8 + hash01(i, 14) * 1.9;
-    const a = 0.10 + 0.30 * hash01(i, 15) * (0.6 + 0.4 * Math.sin(t * 1.4 + i * 2.3));
+    const a = 0.10 + 0.32 * hash01(i, 15) * (0.6 + 0.4 * Math.sin(t * 1.4 + i * 2.3));
     fillCircle(ctx, px, py, r, `rgba(205,245,255,${a.toFixed(3)})`);
   }
-
-  // Kelp silhouettes along the bottom edge, tips swaying in the current.
-  ctx.strokeStyle = rgba(pal.deep, 0.55);
-  ctx.lineCap = 'round';
-  const strands = Math.max(6, Math.floor(w / 110));
-  for (let i = 0; i < strands; i++) {
-    const bx = (i + 0.5 + (hash01(i, 21) - 0.5) * 0.7) * (w / strands);
-    const len = h * (0.10 + hash01(i, 22) * 0.16);
-    const sway = Math.sin(t * 0.7 + i * 1.3) * 14;
-    ctx.lineWidth = 5 + hash01(i, 23) * 6;
-    ctx.beginPath();
-    ctx.moveTo(bx, h + 6);
-    ctx.bezierCurveTo(bx - sway * 0.4, h - len * 0.4,
-                      bx + sway, h - len * 0.75,
-                      bx + sway * 1.5, h - len);
-    ctx.stroke();
-    // Leaf blades.
-    ctx.lineWidth = 3;
-    for (let j = 1; j <= 3; j++) {
-      const ly = h - len * (j / 3.6);
-      const lx = bx + sway * (j / 3);
-      const dir = j % 2 === 0 ? 1 : -1;
-      ctx.beginPath();
-      ctx.moveTo(lx, ly);
-      ctx.quadraticCurveTo(lx + dir * 16, ly - 8, lx + dir * 24, ly - 22);
-      ctx.stroke();
-    }
+  for (let i = 0; i < 20; i++) {
+    const px = hash01(i, 17) * w + Math.sin(t * 0.18 + i * 2.7) * 12;
+    const py = ((hash01(i, 18) + t * 0.0045 * (0.5 + hash01(i, 19))) % 1) * h;
+    const r = 2.2 + hash01(i, 20) * 2.8;
+    fillCircle(ctx, px, py, r, 'rgba(220,248,255,0.10)');
+    fillCircle(ctx, px, py, r * 0.45, 'rgba(235,252,255,0.20)');
+  }
+  // A few plankton sparkles catching the light.
+  for (let i = 0; i < 7; i++) {
+    sparkle(ctx, hash01(i, 24) * w, hash01(i, 25) * h * 0.85,
+            5 + hash01(i, 26) * 5, t, i * 1.9, 'rgba(215,248,255,0.9)');
   }
 
-  // Vignette to pull the eye to the maze.
-  const vig = ctx.createRadialGradient(
-    w / 2, h / 2, Math.min(w, h) * 0.42,
-    w / 2, h / 2, Math.max(w, h) * 0.78);
-  vig.addColorStop(0, 'rgba(0,0,0,0)');
-  vig.addColorStop(1, 'rgba(0,4,12,0.42)');
-  ctx.fillStyle = vig;
-  ctx.fillRect(0, 0, w, h);
+  // Kelp silhouettes in two depth layers, tips swaying in the current.
+  ctx.lineCap = 'round';
+  for (let layer = 0; layer < 2; layer++) {
+    const far = layer === 0;
+    ctx.strokeStyle = far ? rgba(pal.water, 0.38) : rgba(pal.deep, 0.66);
+    const strands = Math.max(5, Math.floor(w / (far ? 110 : 130)));
+    for (let i = 0; i < strands; i++) {
+      const salt = far ? 21 : 27;
+      const bx = (i + 0.5 + (hash01(i, salt) - 0.5) * 0.7) * (w / strands);
+      const len = h * ((far ? 0.14 : 0.10) + hash01(i, salt + 1) * (far ? 0.20 : 0.16));
+      const sway = Math.sin(t * 0.7 + i * 1.3 + layer * 2.0) * (far ? 10 : 14);
+      ctx.lineWidth = (far ? 3.5 : 5) + hash01(i, salt + 2) * (far ? 4 : 6);
+      ctx.beginPath();
+      ctx.moveTo(bx, h + 6);
+      ctx.bezierCurveTo(bx - sway * 0.4, h - len * 0.4,
+                        bx + sway, h - len * 0.75,
+                        bx + sway * 1.5, h - len);
+      ctx.stroke();
+      // Leaf blades.
+      ctx.lineWidth = far ? 2.2 : 3;
+      for (let j = 1; j <= (far ? 2 : 3); j++) {
+        const ly = h - len * (j / 3.6);
+        const lx = bx + sway * (j / 3);
+        const dir = j % 2 === 0 ? 1 : -1;
+        ctx.beginPath();
+        ctx.moveTo(lx, ly);
+        ctx.quadraticCurveTo(lx + dir * 16, ly - 8, lx + dir * 24, ly - 22);
+        ctx.stroke();
+      }
+    }
+  }
 
   ctx.restore();
 }
@@ -241,140 +466,301 @@ export function drawBackground(ctx, w, h, t, palette) {
 // Floor tile — jewel mosaic when explored, dark fog when not
 // ---------------------------------------------------------------------------
 
-export function drawFloorTile(ctx, x, y, s, explored, seedN, palette) {
-  const pal = palette || PALETTES[0];
+// Caustic ribbons: wavy light bands in WORLD space, so the pattern flows
+// continuously across tile borders (the strongest de-gridding cue) and
+// drifts slowly on the internal clock. Drawn live over the cached tile
+// sprite every frame; (x, y) is the draw origin, (worldX, worldY) the
+// tile's real position, which drives the phase.
+function drawCausticRibbons(ctx, x, y, s, worldX, worldY) {
+  const ct = floorClockSeconds();
   ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.lineCap = 'round';
+  for (let k = 0; k < 3; k++) {
+    ctx.beginPath();
+    for (let i = 0; i <= 6; i++) {
+      const px = x + (i / 6) * s;
+      const worldPx = worldX + (i / 6) * s;
+      const py = y + s * (0.18 + k * 0.32)
+               + Math.sin(worldPx * 0.045 + worldY * 0.019 + ct * 1.15 + k * 1.9) * s * 0.065
+               + Math.cos(worldPx * 0.021 - ct * 0.7 + k) * s * 0.030;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.strokeStyle = 'rgba(185,240,255,0.095)';
+    ctx.lineWidth = Math.max(1.5, s * 0.055);
+    ctx.stroke();
+    if (k === 1) { // bright core on the middle ribbon only
+      ctx.strokeStyle = 'rgba(220,250,255,0.14)';
+      ctx.lineWidth = Math.max(1, s * 0.024);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+// Paints one floor tile at (x, y). The static detail is sprite-cached by
+// drawFloorTile below; caustics are only painted here on the no-cache
+// fallback path (withCaustics), otherwise they overlay live so they drift.
+function paintFloorTile(ctx, x, y, s, explored, seedN, pal, worldX, worldY, withCaustics) {
+  const seed = cellSeed(worldX, worldY, s, seedN);
+  ctx.save();
+  // No per-tile clip (pricey in software raster): decorations are sized
+  // to stay inside the tile, and the few soft discs that spill a pixel
+  // into a neighbour only help tiles melt together.
 
   if (!explored) {
-    // Fog of the unexplored: near-black blue, faint cold speckle so the
-    // dark area still reads as water, not a hole in the page.
-    const fog = ctx.createLinearGradient(x, y, x, y + s);
-    fog.addColorStop(0, mix(pal.deep, '#000000', 0.35));
-    fog.addColorStop(1, mix(pal.deep, '#000000', 0.62));
+    // Fog of the unexplored: a deep blue-black gradient (lit toward the
+    // surface corner, abyssal opposite), never flat black, with faint
+    // plankton, distant silhouettes and a whisper of caustic light so the
+    // dark reads as deep water with things living in it.
+    const fog = ctx.createLinearGradient(x, y, x + s, y + s);
+    fog.addColorStop(0, mix(pal.deep, pal.water, 0.30 + hash01(seed, 35) * 0.14));
+    fog.addColorStop(0.55, mix(pal.deep, '#000000', 0.34));
+    fog.addColorStop(1, mix(pal.deep, '#000000', 0.68));
     ctx.fillStyle = fog;
     ctx.fillRect(x, y, s, s);
-    for (let i = 0; i < 3; i++) {
-      const px = x + (0.18 + hash01(seedN, 30 + i) * 0.64) * s;
-      const py = y + (0.18 + hash01(seedN, 40 + i) * 0.64) * s;
-      fillCircle(ctx, px, py, Math.max(1, s * 0.02), 'rgba(140,205,245,0.22)');
+    // Cold light pool, seeded per tile — breaks up the fog field.
+    glowHalo(ctx, x + s * (0.3 + hash01(seed, 36) * 0.4),
+             y + s * (0.3 + hash01(seed, 37) * 0.4),
+             s * 0.85, '#7cc7ee', 0.07 + hash01(seed, 38) * 0.05);
+    // Distant silhouettes: kelp strands or a coral mound, barely there.
+    const sil = hash01(seed, 39);
+    if (sil < 0.16) {
+      ctx.strokeStyle = 'rgba(1,6,15,0.45)';
+      ctx.lineCap = 'round';
+      for (let i = 0; i < 3; i++) {
+        const bx = x + s * (0.30 + i * 0.20 + (hash01(seed, 140 + i) - 0.5) * 0.1);
+        const lean = (hash01(seed, 143 + i) - 0.5) * s * 0.30;
+        ctx.lineWidth = Math.max(1.6, s * 0.045);
+        ctx.beginPath();
+        ctx.moveTo(bx, y + s + 2);
+        ctx.quadraticCurveTo(bx - lean * 0.4, y + s * 0.55, bx + lean, y + s * 0.16);
+        ctx.stroke();
+      }
+    } else if (sil < 0.26) {
+      const mx = x + s * (0.35 + hash01(seed, 146) * 0.3);
+      const my = y + s * 0.86;
+      fillCircle(ctx, mx, my, s * 0.20, 'rgba(1,6,15,0.42)');
+      fillCircle(ctx, mx - s * 0.16, my + s * 0.05, s * 0.13, 'rgba(1,6,15,0.42)');
+      fillCircle(ctx, mx + s * 0.16, my + s * 0.05, s * 0.14, 'rgba(1,6,15,0.42)');
     }
-    ctx.strokeStyle = 'rgba(120,190,235,0.20)';
+    // Faint caustic arc drifting through the murk.
+    ctx.strokeStyle = 'rgba(150,215,250,0.07)';
+    ctx.lineWidth = Math.max(1, s * 0.05);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.arc(x + s * (0.3 + hash01(seed, 147) * 0.4),
+            y + s * (0.3 + hash01(seed, 148) * 0.4),
+            s * (0.20 + hash01(seed, 149) * 0.16),
+            hash01(seed, 150) * TAU, hash01(seed, 150) * TAU + 2.0);
+    ctx.stroke();
+    // Plankton sparkle, varied size/alpha, one warm accent mote.
+    for (let i = 0; i < 6; i++) {
+      const px = x + (0.10 + hash01(seed, 30 + i) * 0.80) * s;
+      const py = y + (0.10 + hash01(seed, 40 + i) * 0.80) * s;
+      const a = 0.10 + hash01(seed, 190 + i) * 0.26;
+      fillCircle(ctx, px, py, Math.max(0.8, s * (0.014 + hash01(seed, 196 + i) * 0.022)),
+                 i === 0 ? rgba(pal.accent, a * 0.8) : `rgba(150,215,250,${a.toFixed(3)})`);
+    }
+    // Feathered edge: a whisper of top light, almost no grid line, so fog
+    // melts into explored tiles instead of butting against them.
+    ctx.strokeStyle = 'rgba(150,215,250,0.12)';
     ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x, y + 0.5);
+    ctx.lineTo(x + s, y + 0.5);
+    ctx.moveTo(x + 0.5, y);
+    ctx.lineTo(x + 0.5, y + s);
+    ctx.stroke();
+    ctx.strokeStyle = 'rgba(120,190,235,0.06)';
     ctx.strokeRect(x + 0.5, y + 0.5, s - 1, s - 1);
     ctx.restore();
     return;
   }
 
-  // Explored: mosaic of the two floor tones, chosen per-cell by seed so
-  // the reef floor looks hand-laid rather than chequered.
-  const alt = hash01(seedN, 51) < 0.5;
-  ctx.fillStyle = alt ? pal.floorAlt : pal.floor;
+  // Explored floor: a per-tile gradient, hue-shifted by seed toward the
+  // water, accent or sand tones, lit from the top-left. Neighbouring
+  // tiles differ in value and hue, so the floor reads as reef rock and
+  // sand patches — not a spreadsheet of identical squares.
+  const alt = hash01(seed, 51) < 0.5;
+  const base = alt ? pal.floorAlt : pal.floor;
+  const tintRoll = hash01(seed, 56);
+  const tinted = tintRoll < 0.34 ? mix(base, pal.water, 0.22)
+               : tintRoll < 0.64 ? mix(base, pal.accent, 0.10)
+               : mix(base, pal.sand, 0.08);
+  // Light direction varies per tile (seeded quadrant) so the gradient
+  // never repeats as a visible tile pattern.
+  const gDir = Math.floor(hash01(seed, 153) * 4);
+  const gx0 = (gDir & 1) ? x + s : x;
+  const gy0 = (gDir & 2) ? y + s : y;
+  const floorGrad = ctx.createLinearGradient(gx0, gy0, x + s - (gx0 - x), y + s - (gy0 - y));
+  floorGrad.addColorStop(0, mix(tinted, '#ffffff', 0.10 + hash01(seed, 57) * 0.08));
+  floorGrad.addColorStop(0.48, tinted);
+  floorGrad.addColorStop(1, mix(tinted, pal.deep, 0.26 + hash01(seed, 58) * 0.12));
+  ctx.fillStyle = floorGrad;
   ctx.fillRect(x, y, s, s);
 
-  // Glassy inset panel with a soft top-light.
-  const inset = Math.max(1.5, s * 0.045);
-  const panel = ctx.createLinearGradient(x, y, x + s * 0.3, y + s);
-  panel.addColorStop(0, 'rgba(255,255,255,0.14)');
-  panel.addColorStop(0.45, 'rgba(255,255,255,0.03)');
-  panel.addColorStop(1, 'rgba(0,0,20,0.16)');
-  ctx.fillStyle = panel;
-  roundedRectPath(ctx, x + inset, y + inset, s - inset * 2, s - inset * 2, s * 0.14);
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(210,245,255,0.13)';
-  ctx.lineWidth = 1;
-  ctx.stroke();
+  // Broad seeded light pool — some tiles catch more surface light.
+  glowHalo(ctx, x + s * (0.26 + hash01(seed, 151) * 0.48),
+           y + s * (0.22 + hash01(seed, 152) * 0.44),
+           s * 0.85, '#aee9ff', 0.13);
 
-  // Caustic shimmer: one faint arc, placed by seed.
-  ctx.strokeStyle = 'rgba(190,240,255,0.10)';
-  ctx.lineWidth = Math.max(1, s * 0.035);
-  ctx.lineCap = 'round';
-  ctx.beginPath();
-  ctx.arc(x + s * (0.3 + hash01(seedN, 52) * 0.4),
-          y + s * (0.3 + hash01(seedN, 53) * 0.4),
-          s * (0.16 + hash01(seedN, 54) * 0.14),
-          hash01(seedN, 55) * TAU, hash01(seedN, 55) * TAU + 1.9);
-  ctx.stroke();
+  if (withCaustics) drawCausticRibbons(ctx, x, y, s, worldX, worldY);
 
-  // Sand speckles.
-  for (let i = 0; i < 5; i++) {
-    const px = x + (0.12 + hash01(seedN, 60 + i) * 0.76) * s;
-    const py = y + (0.12 + hash01(seedN, 70 + i) * 0.76) * s;
-    fillCircle(ctx, px, py, Math.max(0.8, s * (0.014 + hash01(seedN, 80 + i) * 0.02)),
-               rgba(pal.sand, 0.35));
+  // Two seeded caustic arcs for local sparkle variation.
+  for (let i = 0; i < 2; i++) {
+    ctx.strokeStyle = `rgba(190,240,255,${0.10 + i * 0.04})`;
+    ctx.lineWidth = Math.max(1, s * (0.035 - i * 0.012));
+    ctx.beginPath();
+    const a0 = hash01(seed, 55 + i * 3) * TAU;
+    ctx.arc(x + s * (0.3 + hash01(seed, 52 + i * 3) * 0.4),
+            y + s * (0.3 + hash01(seed, 53 + i * 3) * 0.4),
+            s * (0.15 + hash01(seed, 54 + i * 3) * 0.15),
+            a0, a0 + 1.9);
+    ctx.stroke();
   }
 
-  // Occasional coral sprig / anemone cluster in a corner of the tile.
-  const roll = hash01(seedN, 90);
-  if (roll < 0.20) {
-    const cx = x + s * (0.2 + hash01(seedN, 91) * 0.6);
-    const cy = y + s * (0.62 + hash01(seedN, 92) * 0.24);
+  // Sand speckles + dark pebbles: two-tone grain.
+  for (let i = 0; i < 7; i++) {
+    const px = x + (0.08 + hash01(seed, 60 + i) * 0.84) * s;
+    const py = y + (0.08 + hash01(seed, 70 + i) * 0.84) * s;
+    fillCircle(ctx, px, py, Math.max(0.8, s * (0.012 + hash01(seed, 80 + i) * 0.020)),
+               rgba(pal.sand, 0.28 + hash01(seed, 89 + i) * 0.22));
+  }
+  for (let i = 0; i < 3; i++) {
+    const px = x + (0.12 + hash01(seed, 160 + i) * 0.76) * s;
+    const py = y + (0.12 + hash01(seed, 164 + i) * 0.76) * s;
+    const r = Math.max(1, s * (0.020 + hash01(seed, 168 + i) * 0.024));
+    fillCircle(ctx, px, py, r, rgba(pal.deep, 0.38));
+    fillCircle(ctx, px - r * 0.3, py - r * 0.3, r * 0.45, 'rgba(255,255,255,0.28)');
+  }
+
+  // Reef dressing, seeded per tile: anemone cluster, starfish, kelp
+  // silhouette or a little shell — most tiles stay clear for readability.
+  const roll = hash01(seed, 90);
+  if (roll < 0.22) {
+    // Anemone: two rings of tentacle dots around a glowing heart.
+    const ax = x + s * (0.2 + hash01(seed, 91) * 0.6);
+    const ay = y + s * (0.60 + hash01(seed, 92) * 0.26);
     const cr = s * 0.055;
-    for (let i = 0; i < 5; i++) {
-      const a = (i / 5) * TAU + hash01(seedN, 93) * TAU;
-      fillCircle(ctx, cx + Math.cos(a) * cr * 1.5, cy + Math.sin(a) * cr * 1.1,
-                 cr, rgba(pal.wall, 0.85));
+    glowHalo(ctx, ax, ay, s * 0.18, pal.wall, 0.34);
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * TAU + hash01(seed, 93) * TAU;
+      fillCircle(ctx, ax + Math.cos(a) * cr * 1.9, ay + Math.sin(a) * cr * 1.4,
+                 cr * 0.72, rgba(pal.wallGlow, 0.75));
     }
-    fillCircle(ctx, cx, cy, cr * 0.95, rgba(pal.accent, 0.95));
-    fillCircle(ctx, cx - cr * 0.3, cy - cr * 0.3, cr * 0.35, 'rgba(255,255,255,0.85)');
-  } else if (roll < 0.30) {
+    for (let i = 0; i < 5; i++) {
+      const a = (i / 5) * TAU + hash01(seed, 93) * TAU;
+      fillCircle(ctx, ax + Math.cos(a) * cr * 1.35, ay + Math.sin(a) * cr * 1.0,
+                 cr, rgba(pal.wall, 0.9));
+    }
+    fillCircle(ctx, ax, ay, cr * 0.95, rgba(pal.accent, 0.95));
+    fillCircle(ctx, ax - cr * 0.3, ay - cr * 0.3, cr * 0.35, 'rgba(255,255,255,0.9)');
+  } else if (roll < 0.34) {
     // Tiny starfish: five stubby arms around a pale centre.
-    const cx = x + s * (0.25 + hash01(seedN, 94) * 0.5);
-    const cy = y + s * (0.25 + hash01(seedN, 95) * 0.5);
+    const sx = x + s * (0.25 + hash01(seed, 94) * 0.5);
+    const sy = y + s * (0.25 + hash01(seed, 95) * 0.5);
     const r = s * 0.085;
-    ctx.fillStyle = rgba(pal.accent, 0.75);
+    ctx.fillStyle = rgba(pal.accent, 0.78);
     ctx.beginPath();
     for (let i = 0; i < 10; i++) {
-      const a = (i / 10) * TAU - Math.PI / 2;
+      const a = (i / 10) * TAU - Math.PI / 2 + hash01(seed, 96) * TAU;
       const rr = i % 2 === 0 ? r : r * 0.45;
-      const px = cx + Math.cos(a) * rr;
-      const py = cy + Math.sin(a) * rr;
+      const px = sx + Math.cos(a) * rr;
+      const py = sy + Math.sin(a) * rr;
       if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
     }
     ctx.closePath();
     ctx.fill();
+    ctx.strokeStyle = 'rgba(255,248,220,0.55)';
+    ctx.lineWidth = Math.max(0.8, s * 0.014);
+    ctx.stroke();
+    fillCircle(ctx, sx, sy, r * 0.22, 'rgba(255,251,235,0.95)');
+  } else if (roll < 0.48) {
+    // Kelp silhouette blades rising from the tile's lower edge.
+    ctx.strokeStyle = rgba(pal.deep, 0.26);
+    ctx.lineCap = 'round';
+    for (let i = 0; i < 3; i++) {
+      const bx = x + s * (0.24 + i * 0.26 + (hash01(seed, 170 + i) - 0.5) * 0.12);
+      const lean = (hash01(seed, 173 + i) - 0.5) * s * 0.34;
+      const top = y + s * (0.18 + hash01(seed, 176 + i) * 0.25);
+      ctx.lineWidth = Math.max(1.8, s * 0.048);
+      ctx.beginPath();
+      ctx.moveTo(bx, y + s + 2);
+      ctx.quadraticCurveTo(bx - lean * 0.4, (y + s + top) / 2, bx + lean, top);
+      ctx.stroke();
+      ctx.fillStyle = rgba(pal.deep, 0.22);
+      ctx.beginPath();
+      ctx.ellipse(bx + lean * 0.55, (y + s + top) / 2, s * 0.055, s * 0.026,
+                  lean > 0 ? -0.7 : 0.7, 0, TAU);
+      ctx.fill();
+    }
+  } else if (roll < 0.56) {
+    // Little spiral shell: concentric sand arcs.
+    const shx = x + s * (0.28 + hash01(seed, 180) * 0.44);
+    const shy = y + s * (0.30 + hash01(seed, 181) * 0.44);
+    ctx.strokeStyle = rgba(pal.sand, 0.65);
+    ctx.lineCap = 'round';
+    for (let i = 0; i < 3; i++) {
+      ctx.lineWidth = Math.max(1, s * 0.022);
+      ctx.beginPath();
+      ctx.arc(shx, shy, s * (0.035 + i * 0.032),
+              hash01(seed, 182) * TAU, hash01(seed, 182) * TAU + 4.2);
+      ctx.stroke();
+    }
+    fillCircle(ctx, shx, shy, s * 0.022, rgba(pal.sand, 0.9));
   }
 
+  // Edge feather: centre stays lit, borders deepen — tiles melt into each
+  // other and the explored area glows as one pool of light.
+  const edge = ctx.createRadialGradient(
+    x + s / 2, y + s / 2, s * 0.34, x + s / 2, y + s / 2, s * 0.78);
+  edge.addColorStop(0, 'rgba(0,10,25,0)');
+  edge.addColorStop(0.74, 'rgba(0,10,25,0)');
+  edge.addColorStop(1, rgba(pal.deep, 0.17));
+  ctx.fillStyle = edge;
+  ctx.fillRect(x, y, s, s);
+  // Faint top-left sheen so each tile still catches the surface light.
+  ctx.strokeStyle = 'rgba(220,250,255,0.10)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(x, y + 0.5);
+  ctx.lineTo(x + s, y + 0.5);
+  ctx.moveTo(x + 0.5, y);
+  ctx.lineTo(x + 0.5, y + s);
+  ctx.stroke();
+
   ctx.restore();
+}
+
+export function drawFloorTile(ctx, x, y, s, explored, seedN, palette) {
+  const pal = palette || PALETTES[0];
+  const pad = Math.ceil(s * 0.20); // room for soft discs spilling over edges
+  const key = [x, y, s, explored ? 1 : 0, seedN, paletteKey(pal)].join('|');
+  const sprite = cachedSprite(TILE_SPRITES, key, s + pad * 2, s + pad * 2,
+    (g) => paintFloorTile(g, pad, pad, s, explored, seedN, pal, x, y, false));
+  if (!sprite) {
+    paintFloorTile(ctx, x, y, s, explored, seedN, pal, x, y, true);
+    return;
+  }
+  ctx.drawImage(sprite, x - pad, y - pad);
+  if (explored) drawCausticRibbons(ctx, x, y, s, x, y);
 }
 
 // ---------------------------------------------------------------------------
 // Wall segment — a rounded coral ridge between two points
 // ---------------------------------------------------------------------------
 
-export function drawWallSegment(ctx, x1, y1, x2, y2, s, palette, explored) {
-  const pal = palette || PALETTES[0];
-  const thick = Math.max(5, s * 0.21);
+// Paints one wall segment. Fully static, so drawWallSegment below
+// sprite-caches it; `seed` comes from the segment's real endpoints so
+// polyps/buds are identical whether painted direct or into a sprite.
+function paintWallSegment(ctx, x1, y1, x2, y2, s, pal, explored, seed) {
+  const thick = Math.max(5.5, s * 0.245); // chunky coral rock, not a tube
   ctx.save();
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
-  if (!explored) {
-    // Barely-there silhouette inside the fog.
-    ctx.strokeStyle = rgba(pal.deep, 0.85);
-    ctx.lineWidth = thick;
-    ctx.beginPath();
-    ctx.moveTo(x1, y1);
-    ctx.lineTo(x2, y2);
-    ctx.stroke();
-    ctx.strokeStyle = 'rgba(160,215,250,0.48)';
-    ctx.lineWidth = Math.max(1.5, thick * 0.3);
-    ctx.beginPath();
-    ctx.moveTo(x1, y1);
-    ctx.lineTo(x2, y2);
-    ctx.stroke();
-    ctx.restore();
-    return;
-  }
-
-  // 1) Dark reef-rock underlay — gives the wall its outline against floor.
-  ctx.strokeStyle = mix(pal.deep, '#000000', 0.25);
-  ctx.lineWidth = thick * 1.38;
-  ctx.beginPath();
-  ctx.moveTo(x1, y1);
-  ctx.lineTo(x2, y2);
-  ctx.stroke();
-
-  // Segment geometry, shared by the shading passes below.
+  // Segment geometry, shared by every shading pass below.
   const dx = x2 - x1;
   const dy = y2 - y1;
   const len = Math.hypot(dx, dy) || 1;
@@ -384,14 +770,63 @@ export function drawWallSegment(ctx, x1, y1, x2, y2, s, palette, explored) {
   const midX = (x1 + x2) / 2;
   const midY = (y1 + y2) / 2;
 
-  // 2) Coral body with a cylindrical gradient ACROSS the segment:
-  //    bright toward the surface light, deep in shadow underneath.
+  if (!explored) {
+    // Barely-there silhouette inside the fog, with a soft drop shadow and
+    // a cold rim so the dark still has depth.
+    ctx.strokeStyle = 'rgba(0,6,16,0.40)';
+    ctx.lineWidth = thick * 1.30;
+    ctx.beginPath();
+    ctx.moveTo(x1 + thick * 0.14, y1 + thick * 0.26);
+    ctx.lineTo(x2 + thick * 0.14, y2 + thick * 0.26);
+    ctx.stroke();
+    ctx.strokeStyle = rgba(pal.deep, 0.88);
+    ctx.lineWidth = thick * 1.08;
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+    const ox = nx * lift * thick * 0.26;
+    const oy = ny * lift * thick * 0.26 - thick * 0.05;
+    ctx.strokeStyle = 'rgba(160,215,250,0.30)';
+    ctx.lineWidth = Math.max(1.5, thick * 0.26);
+    ctx.beginPath();
+    ctx.moveTo(x1 + ox, y1 + oy);
+    ctx.lineTo(x2 + ox, y2 + oy);
+    ctx.stroke();
+    for (let i = 0; i < 2; i++) {
+      const f = 0.3 + hash01(seed, 105 + i) * 0.4;
+      fillCircle(ctx, x1 + dx * f, y1 + dy * f, thick * 0.09,
+                 'rgba(170,225,252,0.35)');
+    }
+    ctx.restore();
+    return;
+  }
+
+  // 1) Cast shadow: the ridge lifts off the floor toward bottom-right.
+  ctx.strokeStyle = 'rgba(0,8,20,0.36)';
+  ctx.lineWidth = thick * 1.20;
+  ctx.beginPath();
+  ctx.moveTo(x1 + thick * 0.24, y1 + thick * 0.44);
+  ctx.lineTo(x2 + thick * 0.24, y2 + thick * 0.44);
+  ctx.stroke();
+
+  // 2) Dark reef-rock underlay — the wall's outline against the floor.
+  ctx.strokeStyle = mix(pal.deep, '#000000', 0.30);
+  ctx.lineWidth = thick * 1.42;
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
+
+  // 3) Coral body with a cylindrical gradient ACROSS the segment:
+  //    white-hot toward the surface light, deep shadow underneath.
   const body = ctx.createLinearGradient(
-    midX + nx * lift * thick * 0.55, midY + ny * lift * thick * 0.55,
-    midX - nx * lift * thick * 0.55, midY - ny * lift * thick * 0.55);
+    midX + nx * lift * thick * 0.58, midY + ny * lift * thick * 0.58,
+    midX - nx * lift * thick * 0.58, midY - ny * lift * thick * 0.58);
   body.addColorStop(0, mix(pal.wall, '#ffffff', 0.30));
-  body.addColorStop(0.42, pal.wall);
-  body.addColorStop(1, mix(pal.wall, pal.deep, 0.42));
+  body.addColorStop(0.30, mix(pal.wall, pal.wallGlow, 0.42));
+  body.addColorStop(0.58, pal.wall);
+  body.addColorStop(1, mix(pal.wall, pal.deep, 0.52));
   ctx.strokeStyle = body;
   ctx.lineWidth = thick;
   ctx.beginPath();
@@ -399,42 +834,101 @@ export function drawWallSegment(ctx, x1, y1, x2, y2, s, palette, explored) {
   ctx.lineTo(x2, y2);
   ctx.stroke();
 
-  // 3) Slim rim-light stripe offset toward the surface light (up-left).
-  const ox = nx * lift * thick * 0.27;
-  const oy = ny * lift * thick * 0.27 - thick * 0.06;
-  ctx.strokeStyle = rgba(pal.wallGlow, 0.75);
-  ctx.lineWidth = Math.max(1.4, thick * 0.22);
+  // (The body's gradient already darkens the shadow side; no separate
+  // under-shade stripe needed.)
+  // 5) Bright rim-light stripe toward the surface light + white core.
+  const ox = nx * lift * thick * 0.30;
+  const oy = ny * lift * thick * 0.30 - thick * 0.07;
+  ctx.strokeStyle = rgba(pal.wallGlow, 0.85);
+  ctx.lineWidth = Math.max(1.6, thick * 0.26);
   ctx.beginPath();
   ctx.moveTo(x1 + ox, y1 + oy);
   ctx.lineTo(x2 + ox, y2 + oy);
   ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+  ctx.lineWidth = Math.max(1, thick * 0.10);
+  ctx.beginPath();
+  ctx.moveTo(x1 + ox * 1.18, y1 + oy * 1.18);
+  ctx.lineTo(x2 + ox * 1.18, y2 + oy * 1.18);
+  ctx.stroke();
 
-  // 4) Coral polyps: bead dots along the ridge, seeded by the endpoints
-  //    so they are identical every frame.
-  const seed = Math.round(x1 * 3 + y1 * 5 + x2 * 7 + y2 * 11);
-  const beads = Math.max(2, Math.round(len / (s * 0.34)));
+  // 6) Joint knob at the start point: a rounded rock node with a soft
+  //    glow (cheap alpha discs, no gradient). Overlapping segment starts
+  //    build up glowing coral joints at every corner and T-junction.
+  glowHalo(ctx, x1, y1, thick * 1.20, pal.wallGlow, 0.24);
+  fillCircle(ctx, x1, y1, thick * 0.50, mix(pal.wall, pal.wallGlow, 0.38));
+  fillCircle(ctx, x1 - thick * 0.14, y1 - thick * 0.20, thick * 0.12,
+             'rgba(255,255,255,0.9)');
+
+  // 7) Coral polyps and barnacles along the ridge, seeded by the
+  //    endpoints so they are identical every frame.
+  const beads = Math.max(3, Math.round(len / (s * 0.32)));
   for (let i = 0; i < beads; i++) {
     const f = (i + 0.5) / beads;
-    const jitter = (hash01(seed, 100 + i) - 0.5) * thick * 0.5;
+    const jitter = (hash01(seed, 100 + i) - 0.5) * thick * 0.55;
     const px = x1 + dx * f + nx * jitter;
     const py = y1 + dy * f + ny * jitter;
-    const r = thick * (0.10 + hash01(seed, 110 + i) * 0.08);
-    fillCircle(ctx, px, py, r, rgba(pal.wallGlow, 0.8));
-    fillCircle(ctx, px - r * 0.35, py - r * 0.35, r * 0.45, 'rgba(255,255,255,0.9)');
+    const r = thick * (0.10 + hash01(seed, 110 + i) * 0.09);
+    if (hash01(seed, 115 + i) < 0.30) {
+      // Barnacle: pale ring with a dark pore.
+      fillCircle(ctx, px, py, r * 1.25, rgba(pal.sand, 0.85));
+      fillCircle(ctx, px, py, r * 0.55, rgba(pal.deep, 0.75));
+    } else {
+      // Polyp bead with a lit crown.
+      fillCircle(ctx, px, py, r, rgba(pal.wallGlow, 0.85));
+      fillCircle(ctx, px - r * 0.35, py - r * 0.35, r * 0.45, 'rgba(255,255,255,0.92)');
+    }
   }
 
-  // 5) Occasional accent gem nestled in the coral.
+  // 8) Little coral buds sprouting toward the light.
+  for (let i = 0; i < 2; i++) {
+    if (hash01(seed, 130 + i) >= 0.38) continue;
+    const f = 0.28 + hash01(seed, 132 + i) * 0.44;
+    const bx = x1 + dx * f + nx * lift * thick * 0.40;
+    const by = y1 + dy * f + ny * lift * thick * 0.40;
+    const tx = bx + nx * lift * thick * 0.40 + (dx / len) * thick * 0.15;
+    const ty = by + ny * lift * thick * 0.40 + (dy / len) * thick * 0.15 - thick * 0.08;
+    ctx.strokeStyle = rgba(pal.wall, 0.9);
+    ctx.lineWidth = Math.max(1.4, thick * 0.15);
+    ctx.beginPath();
+    ctx.moveTo(bx, by);
+    ctx.quadraticCurveTo(bx + nx * lift * thick * 0.3, by + ny * lift * thick * 0.3 - thick * 0.08, tx, ty);
+    ctx.stroke();
+    fillCircle(ctx, tx, ty, thick * 0.17, rgba(pal.wallGlow, 0.95));
+    fillCircle(ctx, tx - thick * 0.05, ty - thick * 0.06, thick * 0.07,
+               'rgba(255,255,255,0.95)');
+  }
+
+  // 9) Occasional accent gem nestled in the coral, with a real halo.
   if (hash01(seed, 120) < 0.34) {
     const f = 0.25 + hash01(seed, 121) * 0.5;
     const px = x1 + dx * f;
     const py = y1 + dy * f;
-    const r = thick * 0.20;
-    fillCircle(ctx, px, py, r * 1.7, rgba(pal.accent, 0.28));
+    const r = thick * 0.21;
+    glowHalo(ctx, px, py, r * 3.4, pal.accent, 0.44);
     fillCircle(ctx, px, py, r, pal.accent);
     fillCircle(ctx, px - r * 0.35, py - r * 0.35, r * 0.4, 'rgba(255,255,255,0.95)');
   }
 
   ctx.restore();
+}
+
+export function drawWallSegment(ctx, x1, y1, x2, y2, s, palette, explored) {
+  const pal = palette || PALETTES[0];
+  const seed = Math.round(x1 * 3 + y1 * 5 + x2 * 7 + y2 * 11);
+  const pad = Math.ceil(Math.max(5.5, s * 0.245) * 1.7);
+  const minX = Math.min(x1, x2) - pad;
+  const minY = Math.min(y1, y2) - pad;
+  const key = [x1, y1, x2, y2, s, explored ? 1 : 0, paletteKey(pal)].join('|');
+  const sprite = cachedSprite(WALL_SPRITES, key,
+    Math.abs(x2 - x1) + pad * 2, Math.abs(y2 - y1) + pad * 2,
+    (g) => paintWallSegment(g, x1 - minX, y1 - minY, x2 - minX, y2 - minY,
+                            s, pal, explored, seed));
+  if (!sprite) {
+    paintWallSegment(ctx, x1, y1, x2, y2, s, pal, explored, seed);
+    return;
+  }
+  ctx.drawImage(sprite, minX, minY);
 }
 
 // ---------------------------------------------------------------------------
@@ -448,7 +942,8 @@ export function drawPearl(ctx, cx, cy, s, t) {
   ctx.save();
 
   // Halo + soft shadow pool on the floor.
-  glowHalo(ctx, cx, y, s * 0.52, '#ffe9f4', 0.5);
+  layeredGlow(ctx, cx, y, s * 0.62, '#ffd6ec', 0.62);
+  glowHalo(ctx, cx, y, s * 0.34, '#a5d8f5', 0.35);
   ctx.fillStyle = 'rgba(0,10,25,0.30)';
   ctx.beginPath();
   ctx.ellipse(cx, cy + s * 0.30, s * 0.30, s * 0.09, 0, 0, TAU);
@@ -523,7 +1018,20 @@ export function drawPearl(ctx, cx, cy, s, t) {
   ctx.lineWidth = Math.max(1, s * 0.016);
   ctx.stroke();
 
+  // Iridescent sheen arcs wrapping the pearl (pink / cyan / gold).
+  ctx.lineCap = 'round';
+  for (const [style, a0, a1] of [['rgba(249,168,212,0.65)', Math.PI * 1.12, Math.PI * 1.62],
+                                 ['rgba(125,211,252,0.60)', Math.PI * 0.08, Math.PI * 0.52],
+                                 ['rgba(253,224,171,0.55)', Math.PI * 1.72, Math.PI * 2.02]]) {
+    ctx.strokeStyle = style;
+    ctx.lineWidth = Math.max(1.2, s * 0.030);
+    ctx.beginPath();
+    ctx.arc(cx, y, r * 0.92, a0 + Math.sin(t * 1.7 + cx * 0.05) * 0.12,
+            a1 + Math.sin(t * 1.7 + cx * 0.05) * 0.12);
+    ctx.stroke();
+  }
   sparkle(ctx, cx + r * 1.15, y - r * 1.1, s * 0.11, t, cx * 0.1, '#ffffff');
+  sparkle(ctx, cx + r * 0.4, y - r * 1.55, s * 0.075, t, cx * 0.1 + 4.4, '#ffffff');
   sparkle(ctx, cx - r * 1.3, y - r * 0.4, s * 0.08, t, cx * 0.1 + 2.4, '#ffe4f1');
 
   ctx.restore();
@@ -540,7 +1048,8 @@ export function drawKey(ctx, cx, cy, s, t) {
   ctx.translate(cx, y);
   ctx.rotate(-0.62 + Math.sin(t * 1.8) * 0.10);
 
-  glowHalo(ctx, 0, 0, s * 0.55, '#ffd166', 0.55);
+  layeredGlow(ctx, 0, 0, s * 0.64, '#ffd166', 0.66);
+  glowHalo(ctx, -s * 0.24, 0, s * 0.30, '#22d3ee', 0.40);
 
   const gold = ctx.createLinearGradient(-s * 0.3, -s * 0.3, s * 0.35, s * 0.3);
   gold.addColorStop(0, '#fff3c4');
@@ -574,6 +1083,16 @@ export function drawKey(ctx, cx, cy, s, t) {
   ctx.fill();
   ctx.strokeStyle = 'rgba(255,255,255,0.8)';
   ctx.lineWidth = Math.max(1, s * 0.014);
+  ctx.stroke();
+
+  // Gem facet lines.
+  ctx.strokeStyle = 'rgba(255,255,255,0.65)';
+  ctx.lineWidth = Math.max(0.8, s * 0.012);
+  ctx.beginPath();
+  ctx.moveTo(-s * 0.24, -s * 0.105);
+  ctx.lineTo(-s * 0.24, s * 0.105);
+  ctx.moveTo(-s * 0.335, 0);
+  ctx.lineTo(-s * 0.145, 0);
   ctx.stroke();
 
   // Collar, shaft and teeth.
@@ -626,20 +1145,21 @@ export function drawExitGate(ctx, cx, cy, s, t, unlocked) {
   ctx.save();
 
   // 1) Big warm halo — nothing else on screen glows gold this wide.
-  glowHalo(ctx, cx, cy, s * (unlocked ? 1.05 + pulse * 0.12 : 0.82),
-           '#ffb703', unlocked ? 0.62 : 0.40);
+  layeredGlow(ctx, cx, cy, s * (unlocked ? 1.18 + pulse * 0.14 : 0.92),
+              '#ffb703', unlocked ? 0.72 : 0.48);
+  glowHalo(ctx, cx, cy - s * 0.1, s * 0.55, '#fff3c4', unlocked ? 0.55 : 0.30);
 
   // 2) Rotating light rays when open (gentle fan when still locked).
   ctx.save();
   ctx.translate(cx, cy - s * 0.05);
   ctx.globalCompositeOperation = 'lighter';
-  const rays = 12;
+  const rays = 16;
   for (let i = 0; i < rays; i++) {
     const a = (i / rays) * TAU + t * (unlocked ? 0.35 : 0.08);
-    const len = s * (unlocked ? 0.78 + pulse * 0.14 : 0.55);
+    const len = s * (unlocked ? 0.92 + pulse * 0.16 : 0.64);
     const spread = 0.055;
     const rayGrad = ctx.createLinearGradient(0, 0, Math.cos(a) * len, Math.sin(a) * len);
-    rayGrad.addColorStop(0, `rgba(255,214,110,${unlocked ? 0.34 : 0.13})`);
+    rayGrad.addColorStop(0, `rgba(255,214,110,${unlocked ? 0.40 : 0.17})`);
     rayGrad.addColorStop(1, 'rgba(255,214,110,0)');
     ctx.fillStyle = rayGrad;
     ctx.beginPath();
@@ -649,6 +1169,18 @@ export function drawExitGate(ctx, cx, cy, s, t, unlocked) {
     ctx.closePath();
     ctx.fill();
   }
+  ctx.restore();
+
+  // 2b) Warm light spilling across the floor in front of the gate.
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  const spill = ctx.createRadialGradient(cx, baseY, s * 0.05, cx, baseY, s * 0.95);
+  spill.addColorStop(0, `rgba(255,205,110,${unlocked ? 0.42 : 0.22})`);
+  spill.addColorStop(1, 'rgba(255,205,110,0)');
+  ctx.fillStyle = spill;
+  ctx.beginPath();
+  ctx.ellipse(cx, baseY, s * 0.95, s * 0.42, 0, 0, TAU);
+  ctx.fill();
   ctx.restore();
 
   // 3) Stone step the gate stands on.
@@ -764,6 +1296,7 @@ export function drawExitGate(ctx, cx, cy, s, t, unlocked) {
     const gx = cx + Math.cos(a) * gateW * 0.5;
     const gy = springY + Math.sin(a) * gateW * 0.5;
     const gr = s * (i === 2 ? 0.075 : 0.048);
+    glowHalo(ctx, gx, gy, gr * 2.6, i === 2 ? '#f472b6' : '#22d3ee', 0.45);
     const gem = ctx.createRadialGradient(gx - gr * 0.3, gy - gr * 0.3, 1, gx, gy, gr);
     gem.addColorStop(0, '#ecfeff');
     gem.addColorStop(0.5, i === 2 ? '#f472b6' : '#22d3ee');
@@ -845,15 +1378,16 @@ export function drawPlayer(ctx, cx, cy, s, t, dirX, dirY) {
   ctx.save();
 
   // Halo + floor shadow.
-  glowHalo(ctx, cx, y, s * 0.72, '#38e1ff', 0.5);
+  layeredGlow(ctx, cx, y, s * 0.84, '#38e1ff', 0.60);
+  glowHalo(ctx, cx, y, s * 0.42, '#ffffff', 0.30);
   ctx.fillStyle = 'rgba(0,10,25,0.32)';
   ctx.beginPath();
   ctx.ellipse(cx, cy + s * 0.36, s * 0.27, s * 0.08, 0, 0, TAU);
   ctx.fill();
 
   // Bubble trail drifting up behind the orb.
-  for (let i = 0; i < 4; i++) {
-    const rise = ((t * 0.55 + i * 0.27) % 1);
+  for (let i = 0; i < 7; i++) {
+    const rise = ((t * 0.55 + i * 0.155) % 1);
     const bx = cx - dx * r * (0.9 + rise * 0.8) + Math.sin(t * 4 + i * 2.1) * s * 0.03;
     const by = y + r * 0.55 - rise * s * 0.55;
     const br = s * (0.028 + rise * 0.035);
@@ -864,6 +1398,27 @@ export function drawPlayer(ctx, cx, cy, s, t, dirX, dirY) {
     fillCircle(ctx, bx - br * 0.35, by - br * 0.35, br * 0.28,
                `rgba(255,255,255,${(0.9 * (1 - rise)).toFixed(3)})`);
   }
+
+  // Rotating halo arcs around the orb — a diver's light ring.
+  ctx.save();
+  ctx.strokeStyle = 'rgba(140,240,255,0.55)';
+  ctx.lineWidth = Math.max(1.6, s * 0.030);
+  ctx.lineCap = 'round';
+  for (let i = 0; i < 3; i++) {
+    const start = t * 1.9 + i * (TAU / 3);
+    ctx.beginPath();
+    ctx.arc(cx, y, r * 1.24, start, start + 1.15);
+    ctx.stroke();
+  }
+  ctx.strokeStyle = 'rgba(255,209,102,0.40)';
+  ctx.lineWidth = Math.max(1.2, s * 0.020);
+  for (let i = 0; i < 2; i++) {
+    const start = -t * 1.3 + i * Math.PI + 0.6;
+    ctx.beginPath();
+    ctx.arc(cx, y, r * 1.38, start, start + 0.8);
+    ctx.stroke();
+  }
+  ctx.restore();
 
   // Little fin tail opposite the swim direction, wagging.
   const tailAngle = Math.atan2(dy, dx) + Math.PI;
@@ -882,6 +1437,16 @@ export function drawPlayer(ctx, cx, cy, s, t, dirX, dirY) {
   ctx.quadraticCurveTo(r * 0.62, 0, r * 0.9, r * 0.42);
   ctx.quadraticCurveTo(r * 0.55, r * 0.52, 0, 0);
   ctx.fill();
+  // Fin rays.
+  ctx.strokeStyle = 'rgba(255,237,213,0.65)';
+  ctx.lineWidth = Math.max(1, s * 0.018);
+  ctx.lineCap = 'round';
+  for (const f of [-0.30, 0, 0.30]) {
+    ctx.beginPath();
+    ctx.moveTo(r * 0.12, 0);
+    ctx.quadraticCurveTo(r * 0.55, f * r * 0.8, r * 0.86, f * r * 1.25);
+    ctx.stroke();
+  }
   ctx.restore();
 
   // Glass orb body. (Second and last shadowBlur user.)
@@ -944,6 +1509,13 @@ export function drawPlayer(ctx, cx, cy, s, t, dirX, dirY) {
   ctx.beginPath();
   ctx.arc(cx, y, r * 0.84, Math.PI * 0.30, Math.PI * 0.78);
   ctx.stroke();
+  // Bright rim-light along the top of the glass.
+  ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+  ctx.lineWidth = Math.max(1.6, s * 0.034);
+  ctx.beginPath();
+  ctx.arc(cx, y, r * 0.97, Math.PI * 1.12, Math.PI * 1.72);
+  ctx.stroke();
+  sparkle(ctx, cx + r * 1.05, y - r * 0.85, s * 0.085, t, 0.8, '#d9fbff');
 
   ctx.restore();
 }
@@ -968,7 +1540,8 @@ export function drawJelly(ctx, cx, cy, s, t, seedN) {
   const bellH = s * 0.30 * (1 + pulse * 0.10);
   ctx.save();
 
-  glowHalo(ctx, cx, y, s * 0.62, fam.glow, 0.42);
+  layeredGlow(ctx, cx, y, s * 0.74, fam.glow, 0.52);
+  glowHalo(ctx, cx, y - bellH * 0.3, s * 0.36, '#ffffff', 0.28);
   ctx.fillStyle = 'rgba(0,10,25,0.26)';
   ctx.beginPath();
   ctx.ellipse(cx, cy + s * 0.40, s * 0.24, s * 0.07, 0, 0, TAU);
@@ -982,14 +1555,18 @@ export function drawJelly(ctx, cx, cy, s, t, seedN) {
     const startY = y + bellH * 0.55;
     const len = s * (0.34 + hash01(seedN, 310 + i) * 0.14);
     const wave = Math.sin(t * 3.4 + phase + i * 1.25) * s * 0.055;
-    ctx.strokeStyle = rgba(fam.mid, 0.75);
-    ctx.lineWidth = Math.max(1.6, s * 0.038);
-    ctx.beginPath();
-    ctx.moveTo(startX, startY);
-    ctx.bezierCurveTo(startX + wave, startY + len * 0.35,
-                      startX - wave, startY + len * 0.7,
-                      startX + wave * 1.4, startY + len);
-    ctx.stroke();
+    // Glow under-stroke, then the tentacle itself.
+    for (const [style, width] of [[rgba(fam.glow, 0.30), s * 0.078],
+                                  [rgba(fam.mid, 0.78), s * 0.038]]) {
+      ctx.strokeStyle = style;
+      ctx.lineWidth = Math.max(1.6, width);
+      ctx.beginPath();
+      ctx.moveTo(startX, startY);
+      ctx.bezierCurveTo(startX + wave, startY + len * 0.35,
+                        startX - wave, startY + len * 0.7,
+                        startX + wave * 1.4, startY + len);
+      ctx.stroke();
+    }
     // Sting bead at the tip.
     fillCircle(ctx, startX + wave * 1.4, startY + len, s * 0.030, rgba(fam.light, 0.9));
   }
@@ -1033,6 +1610,26 @@ export function drawJelly(ctx, cx, cy, s, t, seedN) {
   ctx.strokeStyle = rgba(fam.light, 0.75);
   ctx.lineWidth = Math.max(1.2, s * 0.022);
   ctx.stroke();
+
+  // Translucent inner bell + radial canals seen through the dome.
+  ctx.strokeStyle = rgba(fam.light, 0.38);
+  ctx.lineCap = 'round';
+  for (let i = 1; i <= 3; i++) {
+    ctx.lineWidth = Math.max(1, s * 0.020);
+    ctx.beginPath();
+    ctx.arc(cx, y + bellH * 0.18, bellW * (0.34 + i * 0.20),
+            Math.PI * 1.06, Math.PI * 1.94);
+    ctx.stroke();
+  }
+  ctx.strokeStyle = rgba(fam.light, 0.30);
+  for (let i = 0; i < 5; i++) {
+    const a = Math.PI * (1.14 + i * 0.18);
+    ctx.beginPath();
+    ctx.moveTo(cx, y - bellH * 0.30);
+    ctx.lineTo(cx + Math.cos(a) * bellW * 0.92,
+               y - bellH * 0.30 + Math.sin(a) * bellH * 0.95);
+    ctx.stroke();
+  }
 
   // Inner organs: glowing core + ring spots seen through the bell.
   glowHalo(ctx, cx, y - bellH * 0.35, bellW * 0.75, '#ffffff', 0.35);
@@ -1088,7 +1685,7 @@ export function drawJelly(ctx, cx, cy, s, t, seedN) {
 
 export function drawBubbles(ctx, w, h, t) {
   ctx.save();
-  const count = 34;
+  const count = 48;
   for (let i = 0; i < count; i++) {
     const speed = 0.035 + hash01(i, 401) * 0.075;      // screen-heights / second
     const rise = ((hash01(i, 402) + t * speed) % 1 + 1) % 1;
@@ -1096,7 +1693,7 @@ export function drawBubbles(ctx, w, h, t) {
     const wobble = Math.sin(t * (1.6 + hash01(i, 404)) + i * 1.9) * (4 + hash01(i, 405) * 9);
     const bx = baseX + wobble;
     const by = h + 14 - rise * (h + 28);
-    const r = 2 + hash01(i, 406) * 7.5;
+    const r = 1.8 + hash01(i, 406) * 8.5 + (hash01(i, 407) < 0.12 ? 5 : 0);
     const fade = Math.sin(rise * Math.PI);              // fade in/out at edges
 
     // Bubble body: faint fill, bright rim, specular dot.
@@ -1114,6 +1711,16 @@ export function drawBubbles(ctx, w, h, t) {
     ctx.lineCap = 'round';
     ctx.beginPath();
     ctx.arc(bx, by, r * 0.78, Math.PI * 0.25, Math.PI * 0.7);
+    ctx.stroke();
+    // Iridescent pink/cyan sheen on the upper rim.
+    ctx.strokeStyle = `rgba(249,168,212,${(0.38 * fade).toFixed(3)})`;
+    ctx.lineWidth = Math.max(1, r * 0.12);
+    ctx.beginPath();
+    ctx.arc(bx, by, r * 0.88, Math.PI * 1.08, Math.PI * 1.52);
+    ctx.stroke();
+    ctx.strokeStyle = `rgba(125,211,252,${(0.34 * fade).toFixed(3)})`;
+    ctx.beginPath();
+    ctx.arc(bx, by, r * 0.88, Math.PI * 1.58, Math.PI * 1.95);
     ctx.stroke();
   }
   ctx.restore();
@@ -1136,14 +1743,21 @@ function drawRoadTileBase(ctx, cx, cy, s, t, glowHex, ringHex, warning) {
   const discR = s * (0.395 + pulse * 0.018);
 
   // Wide halo so the tile pops against any floor palette.
-  glowHalo(ctx, cx, cy, s * (0.64 + pulse * 0.07), glowHex,
-           warning ? 0.42 + pulse * 0.16 : 0.50 + pulse * 0.20);
+  layeredGlow(ctx, cx, cy, s * (0.74 + pulse * 0.08), glowHex,
+              warning ? 0.52 + pulse * 0.18 : 0.62 + pulse * 0.22);
+  glowHalo(ctx, cx, cy, s * 0.40, '#ffffff', warning ? 0.10 : 0.22);
 
   // Expanding sonar-style pulse ring, fading as it grows.
   const wave = ((t * 0.55 + phase * 0.16) % 1 + 1) % 1;
   ctx.strokeStyle = rgba(ringHex, (1 - wave) * (warning ? 0.45 : 0.55));
   ctx.lineWidth = Math.max(1.4, s * 0.032 * (1 - wave * 0.5));
   circle(ctx, cx, cy, s * (0.40 + wave * 0.20));
+  ctx.stroke();
+  // Second, slower sonar wave half a cycle behind the first.
+  const wave2 = (wave + 0.5) % 1;
+  ctx.strokeStyle = rgba(ringHex, (1 - wave2) * (warning ? 0.28 : 0.34));
+  ctx.lineWidth = Math.max(1.1, s * 0.024 * (1 - wave2 * 0.5));
+  circle(ctx, cx, cy, s * (0.40 + wave2 * 0.20));
   ctx.stroke();
 
   // Soft shadow pool, then the disc itself.
@@ -1165,10 +1779,29 @@ function drawRoadTileBase(ctx, cx, cy, s, t, glowHex, ringHex, warning) {
   ctx.fillStyle = disc;
   circle(ctx, cx, cy, discR);
   ctx.fill();
+  // Seeded-looking dot texture inside the disc (phase from position).
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * TAU + phase;
+    fillCircle(ctx, cx + Math.cos(a) * discR * 0.78, cy + Math.sin(a) * discR * 0.78,
+               Math.max(0.9, s * 0.020),
+               warning ? rgba(ringHex, 0.35) : 'rgba(255,255,255,0.38)');
+  }
+  // Soft top-light sheen across the disc.
+  ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+  ctx.lineWidth = Math.max(1.2, s * 0.026);
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.arc(cx, cy, discR * 0.88, Math.PI * 1.12, Math.PI * 1.62);
+  ctx.stroke();
 
   // The ring: solid + white inner hairline for rewards, rotating dashes
   // for penalties — the fastest good/bad tell at a glance.
   ctx.lineCap = 'round';
+  // Wide soft under-glow so the ring itself appears to emit light.
+  ctx.strokeStyle = rgba(ringHex, 0.30);
+  ctx.lineWidth = Math.max(3.5, s * 0.115);
+  circle(ctx, cx, cy, discR);
+  ctx.stroke();
   if (warning) {
     ctx.strokeStyle = rgba(ringHex, 0.95);
     ctx.lineWidth = Math.max(2.2, s * 0.055);
@@ -1187,6 +1820,26 @@ function drawRoadTileBase(ctx, cx, cy, s, t, glowHex, ringHex, warning) {
     ctx.lineWidth = Math.max(1, s * 0.018);
     circle(ctx, cx, cy, discR - s * 0.045);
     ctx.stroke();
+  }
+  // Orbiting accents: sparkle motes circling a reward, a counter-rotating
+  // dashed warning halo around a penalty.
+  if (warning) {
+    ctx.strokeStyle = rgba(ringHex, 0.55);
+    ctx.lineWidth = Math.max(1.6, s * 0.034);
+    ctx.setLineDash([s * 0.055, s * 0.075]);
+    ctx.lineDashOffset = t * s * 0.30;
+    circle(ctx, cx, cy, discR + s * 0.065);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.lineDashOffset = 0;
+  } else {
+    for (let i = 0; i < 3; i++) {
+      const a = t * 1.7 + phase + i * (TAU / 3);
+      const px = cx + Math.cos(a) * (discR + s * 0.075);
+      const py = cy + Math.sin(a) * (discR + s * 0.075);
+      fillCircle(ctx, px, py, s * 0.062, rgba(ringHex, 0.35));
+      fillCircle(ctx, px, py, Math.max(1.3, s * 0.026), '#ffffff');
+    }
   }
   return discR;
 }

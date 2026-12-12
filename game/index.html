@@ -3,7 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#03182a">
+<meta name="description" content="Tideglass Reef — a deep-sea maze. Collect tide keys, gather pearls, ride tailwind currents and dodge the urchins.">
 <title>Tideglass Reef — a deep-sea maze</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🪸</text></svg>">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -47,15 +50,17 @@
       <p class="minimap-label">🗺 Map · fills as you go</p>
       <canvas id="minimap" width="272" height="132"></canvas>
     </section>
-    <ul id="legend">
-      <li class="legend-item"><span class="legend-icon legend-exit"></span>EXIT gate</li>
-      <li class="legend-item"><span class="legend-icon legend-key"></span>tide key</li>
-      <li class="legend-item"><span class="legend-icon legend-pearl"></span>pearl</li>
-      <li class="legend-item"><span class="legend-icon legend-jelly"></span>jellyfish</li>
-      <li class="legend-item is-reward"><span class="legend-icon legend-star"></span>bonus star</li>
-      <li class="legend-item is-reward"><span class="legend-icon legend-boost"></span>current boost</li>
-      <li class="legend-item is-trap"><span class="legend-icon legend-urchin"></span>urchin trap</li>
-      <li class="legend-item is-trap"><span class="legend-icon legend-whirlpool"></span>whirlpool</li>
+    <!-- Reef guide: CSS-drawn icons, warm rows = road rewards,
+         warning rows = road traps. Icons are decorative only. -->
+    <ul id="legend" aria-label="Reef guide">
+      <li class="legend-item"><span class="legend-icon legend-exit" aria-hidden="true"></span>EXIT gate</li>
+      <li class="legend-item"><span class="legend-icon legend-key" aria-hidden="true"></span>tide key</li>
+      <li class="legend-item"><span class="legend-icon legend-pearl" aria-hidden="true"></span>pearl</li>
+      <li class="legend-item"><span class="legend-icon legend-jelly" aria-hidden="true"></span>jellyfish</li>
+      <li class="legend-item is-reward"><span class="legend-icon legend-star" aria-hidden="true"></span>bonus star</li>
+      <li class="legend-item is-reward"><span class="legend-icon legend-boost" aria-hidden="true"></span>current boost</li>
+      <li class="legend-item is-trap"><span class="legend-icon legend-urchin" aria-hidden="true"></span>urchin trap</li>
+      <li class="legend-item is-trap"><span class="legend-icon legend-whirlpool" aria-hidden="true"></span>whirlpool</li>
     </ul>
     <div class="btn-row">
       <button class="btn btn-ghost" id="btnPause" type="button">⏸ Pause</button>
