@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tideglass Reef — a deep-sea maze</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <main id="stage">
+    <canvas id="gameCanvas" width="960" height="720"></canvas>
+    <div id="toast" aria-live="polite"></div>
+  </main>
+  <aside id="panel">
+    <header class="panel-header">
+      <h1 class="panel-title">🪸 TIDEGLASS REEF</h1>
+      <p class="panel-subtitle"><span id="hudHearts">♥♥♥</span> · SCORE <b id="hudScore">0</b></p>
+      <p class="level-name" id="hudLevel">Level 1 · Shallow Reef</p>
+    </header>
+    <section class="hud">
+      <div class="hud-row hud-timer">
+        <span class="hud-label">⏱ Timer</span>
+        <span class="hud-value" id="hudTime">0:00</span>
+        <span class="hud-note" id="hudPar">par 0:45</span>
+      </div>
+      <div class="hud-row hud-steps">
+        <span class="hud-label">👣 Steps</span>
+        <span class="hud-value" id="hudSteps">0</span>
+        <span class="hud-note" id="hudBest">best —</span>
+      </div>
+      <div class="hud-row hud-pearls">
+        <span class="hud-label">🦪 Pearls</span>
+        <span class="hud-value" id="hudPearls">0/8</span>
+        <span class="hud-note">+100 each</span>
+      </div>
+      <div class="hud-row hud-keys">
+        <span class="hud-label">🗝 Keys</span>
+        <span class="hud-value" id="hudKeys">0/1</span>
+        <span class="hud-note" id="hudGate">gate locked</span>
+      </div>
+    </section>
+    <section class="minimap-wrap">
+      <p class="minimap-label">🗺 Map · fills as you go</p>
+      <canvas id="minimap" width="272" height="164"></canvas>
+    </section>
+    <ul id="legend">
+      <li class="legend-item"><span class="legend-icon legend-exit"></span>EXIT gate</li>
+      <li class="legend-item"><span class="legend-icon legend-key"></span>tide key</li>
+      <li class="legend-item"><span class="legend-icon legend-pearl"></span>pearl</li>
+      <li class="legend-item"><span class="legend-icon legend-jelly"></span>jellyfish</li>
+    </ul>
+    <div class="btn-row">
+      <button class="btn btn-ghost" id="btnPause" type="button">⏸ Pause</button>
+      <button class="btn btn-ghost" id="btnRestart" type="button">↻ Restart</button>
+      <button class="btn btn-ghost is-on" id="btnSound" type="button">🔊 Sound</button>
+    </div>
+    <p class="controls-hint">⌨ <b>WASD / Arrows</b> · 🖱 <b>Click a cell</b> to swim there</p>
+  </aside>
+  <div id="overlay" class="hidden"></div>
+</div>
+<script type="module" src="src/game.js"></script>
+</body>
+</html>
