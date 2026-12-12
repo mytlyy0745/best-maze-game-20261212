@@ -39,8 +39,18 @@ const state = {
   jellies: [], jellyTimer: 0,
   hearts: 3, steps: 0, elapsed: 0, penalty: 0,
   invulnUntil: 0, particles: [], toastUntil: 0,
-  best: JSON.parse(localStorage.getItem('tideglass-best') || '{}'),
+  best: loadBestTimes(),
 };
+
+function loadBestTimes() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem('tideglass-best') || '{}');
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch { return {}; }
+}
+function saveBestTimes() {
+  try { localStorage.setItem('tideglass-best', JSON.stringify(state.best)); } catch { /* storage unavailable */ }
+}
 
 const cellKey = (x, y) => x + ',' + y;
 const idx = (x, y) => y * state.maze.cols + x;
@@ -93,7 +103,7 @@ function startLevel(level, seed) {
   state.jellies = m.jellyCells.map((c, i) => ({
     x: c.x, y: c.y, px: c.x, py: c.y, fromX: c.x, fromY: c.y, t: 1, seed: i * 1.7 + 0.6,
   }));
-  state.hearts = 3; state.steps = 0; state.elapsed = 0; state.penalty = 0;
+  state.hearts = 3; state.steps = 0; state.elapsed = 0; state.penalty = 0; state.jellyTimer = 0;
   state.particles = []; state.invulnUntil = 0;
   revealAround(m.start.x, m.start.y, 2);
   updateHud();
@@ -224,7 +234,7 @@ function winLevel() {
   const prevBest = state.best[state.level];
   if (!prevBest || total < prevBest) {
     state.best[state.level] = Math.round(total);
-    localStorage.setItem('tideglass-best', JSON.stringify(state.best));
+    saveBestTimes();
   }
   burst(m.exit.x + 0.5, m.exit.y + 0.5, '#ffd76a', 60);
   audio.win();
@@ -441,6 +451,7 @@ window.addEventListener('keydown', (e) => {
   else if (e.code === 'KeyR' && state.screen === 'playing') { startLevel(state.level, state.seed); showToast('↻ Restarted — same reef, fresh swim.'); }
   else if (e.code === 'Enter' && state.screen === 'title') beginPlay(0);
 });
+window.addEventListener('blur', () => { state.heldDir = null; state.queue = []; });
 window.addEventListener('keyup', (e) => {
   if (KEY_DIRS[e.code] && state.heldDir === KEY_DIRS[e.code]) state.heldDir = null;
 });
